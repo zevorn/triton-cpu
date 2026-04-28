@@ -801,6 +801,22 @@ void init_triton_llvm(py::module &&m) {
     mod->setDataLayout(machine->createDataLayout());
   });
 
+  m.def("set_target",
+        [](llvm::Module *mod, const std::string &tripleStr,
+           const std::string &cpu, const std::string &features) {
+          mod->setTargetTriple(Triple(tripleStr));
+          std::string error;
+          auto target = llvm::TargetRegistry::lookupTarget(
+              mod->getTargetTriple(), error);
+          if (!target) {
+            throw std::runtime_error("target lookup error: " + error);
+          }
+          std::unique_ptr<llvm::TargetMachine> machine{
+              target->createTargetMachine(mod->getTargetTriple(), cpu, features,
+                                          {}, llvm::Reloc::PIC_)};
+          mod->setDataLayout(machine->createDataLayout());
+        });
+
   m.def(
       "translate_to_host_asm",
       [](std::string llvmIR, bool enable_fp_fusion,
@@ -860,12 +876,11 @@ void init_triton_llvm(py::module &&m) {
       "translate_to_asm",
       [](std::string llvmIR, std::string triple, std::string proc,
          std::string features, std::vector<std::string> flags,
-         bool enable_fp_fusion, bool isObject) -> py::object {
+         bool enable_fp_fusion, bool isObject,
+         bool enable_fast_math) -> py::object {
         std::string obj;
         {
-          // when allow_threads goes out of scope, gil will be released
           py::gil_scoped_release allow_threads;
-          // create LLVM module from C++
           llvm::LLVMContext context;
           std::unique_ptr<llvm::MemoryBuffer> buffer =
               llvm::MemoryBuffer::getMemBuffer(llvmIR.c_str());
@@ -878,13 +893,17 @@ void init_triton_llvm(py::module &&m) {
                 "lineno: " + std::to_string(error.getLineNo()));
           }
           obj = translateLLVMIRToASM(*module, triple, proc, features, flags,
-                                     enable_fp_fusion, isObject);
+                                     enable_fp_fusion, isObject,
+                                     enable_fast_math);
         }
         if (isObject)
           return py::bytes(obj);
         else
           return py::str(obj);
       },
+      py::arg("llvmIR"), py::arg("triple"), py::arg("proc"),
+      py::arg("features"), py::arg("flags"), py::arg("enable_fp_fusion"),
+      py::arg("isObject"), py::arg("enable_fast_math") = false,
       ret::take_ownership);
 
   m.def("dump_sched_dag", [](std::string llvmIR, std::string triple,

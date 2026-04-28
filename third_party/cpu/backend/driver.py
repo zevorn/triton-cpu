@@ -2,6 +2,8 @@ import os
 import hashlib
 import importlib
 import importlib.resources
+import platform
+import struct
 import tempfile
 import time
 
@@ -14,6 +16,26 @@ from triton.backends.compiler import GPUTarget
 
 from pathlib import Path
 from triton._C.libtriton import llvm
+
+_ELF_MACHINES = {"x86_64": 62, "aarch64": 183, "riscv64": 243}
+_ELF_MACHINE_NAMES = {v: k for k, v in _ELF_MACHINES.items()}
+
+
+def _elf_machine(data):
+    if len(data) < 20 or data[:4] != b'\x7fELF':
+        return None
+    return struct.unpack_from('<H', data, 18)[0]
+
+
+def _host_elf_machine():
+    m = platform.machine()
+    if m in ("x86_64", "AMD64"):
+        return 62
+    if m in ("aarch64", "arm64"):
+        return 183
+    if m == "riscv64":
+        return 243
+    return None
 
 _dirname = os.getenv("TRITON_SYS_PATH", default="/usr/local")
 # for locating libTritonCPURuntime
@@ -73,6 +95,14 @@ class CPUUtils(object):
         pass
 
     def load_binary(self, name, kernel, shared_mem, device):
+        machine = _elf_machine(kernel)
+        host_machine = _host_elf_machine()
+        if machine is not None and host_machine is not None and machine != host_machine:
+            arch_name = _ELF_MACHINE_NAMES.get(machine, f"unknown({machine})")
+            raise RuntimeError(
+                f"Cannot load {arch_name} ELF binary on {platform.machine()} host. "
+                f"Cross-compiled kernels require target-native execution "
+                f"(e.g., qemu-{arch_name} for user-mode emulation).")
         with tempfile.NamedTemporaryFile(mode="wb", suffix=".so") as f:
             f.write(kernel)
             f.flush()

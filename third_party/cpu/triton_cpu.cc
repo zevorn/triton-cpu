@@ -122,6 +122,9 @@ void init_triton_cpu_passes_ttcpuir(py::module &&m) {
     pm.addPass(mlir::triton::cpu::createConvertDotToAMX(
         convertInt8, convertFp16, convertBf16));
   });
+  m.def("add_convert_dot_to_rvv", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::cpu::createConvertDotToRVV());
+  });
   m.def("add_convert_dot_to_fma", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::cpu::createConvertDotToFMA());
   });
@@ -178,29 +181,17 @@ void init_triton_cpu_passes_ttcpuir(py::module &&m) {
     pm.addPass(mlir::memref::createExpandStridedMetadataPass());
   });
   m.def("add_vector_to_llvmir",
-        [](mlir::PassManager &pm, bool reassoc_fp_reduction) {
+        [](mlir::PassManager &pm, bool reassoc_fp_reduction,
+           const std::string &target_arch) {
           mlir::ConvertVectorToLLVMPassOptions opts;
           opts.reassociateFPReductions = reassoc_fp_reduction;
-          // opts.force32BitVectorIndices = true;
-          // opts.armNeon = false;
-          // opts.armSVE = false;
-          opts.x86 = true;
-          // opts.vectorTransformsOptions();
-          // TODO: Check whether we need these parameters.
-          // Somehow it helps arm.
-          //
-          // VectorContractLowering::Dot is default and fine, but it takes too
-          // long to compile on arm. I guess it generated too many ir ops.
-          // (!WA!)
-          //
-          // VectorContractLowering::Matmul generates error: "Do not know
-          // how to split the result of this operator!" with
-          // "llvm.matrix.multiply". On those ops no progress for some time, so
-          // it can be replaced with `vector.matmul`.
-          //
-          // VectorContractLowering::OuterProduct somehow
-          // works, but it might not be the most performant way. It's most
-          // widely used path for this lowering in CPU case.
+          if (target_arch == "x86_64" || target_arch == "i686" ||
+              target_arch == "i386") {
+            opts.x86 = true;
+          } else if (target_arch == "aarch64" || target_arch == "arm64" ||
+                     target_arch == "armv8") {
+            opts.armNeon = true;
+          }
           opts.vectorContractLowering =
               mlir::vector::VectorContractLowering::OuterProduct;
           pm.addPass(mlir::createConvertVectorToLLVMPass(opts));
