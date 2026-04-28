@@ -11,15 +11,16 @@ from itertools import chain, product
 
 
 def get_native_vector_size_in_bits():
-    """
-    Returns the native vector size of the CPU.
-    Assuming x86 always uses "auto dispatch" with 512-bit vectors for Sleef.
-    """
     cpu_features = llvm.get_cpu_features()
-    # TODO support for arm sve w/ VLA
     if "neon" in cpu_features:
         return 128
-    return 512
+    if "avx512f" in cpu_features:
+        return 512
+    if "avx" in cpu_features:
+        return 256
+    if "sse" in cpu_features:
+        return 128
+    return 128
 
 
 def is_interpreter():
@@ -37,6 +38,8 @@ lib_prefix = {
     "libmvec": "_ZGV",
 }
 arch = triton.runtime.driver.active.get_current_target().arch
+_cpu_features = llvm.get_cpu_features()
+_has_avx512f = "avx512f" in _cpu_features
 
 vec_sizes = [1, 2, 4, 8, 16, 32, 64, 128]
 scalar_sizes = [1, 4, 16, 64]
@@ -67,8 +70,8 @@ def check_num_vec_calls(meta, vec_lib, dtype_str, size, is_always_extern=False):
 def test_tensor_math_fn(vec_lib, dtype_str, math_fn, size, device):
     if not is_cpu():
         pytest.skip("This test is CPU-specific")
-    if vec_lib == "libmvec" and arch != "x86_64":
-        pytest.skip("Vectorized libm calls are supported for x86 target only.")
+    if vec_lib == "libmvec" and (arch != "x86_64" or not _has_avx512f):
+        pytest.skip("libmvec requires x86_64 with avx512f")
 
     @triton.jit
     def kernel(src, dst, MATH_FN: tl.constexpr, BLOCK_SIZE: tl.constexpr):
@@ -98,8 +101,8 @@ def test_tensor_math_fn(vec_lib, dtype_str, math_fn, size, device):
 def test_libdevice_math_fn(vec_lib, dtype_str, math_fn, size, device):
     if not is_cpu():
         pytest.skip("This test is CPU-specific")
-    if vec_lib == "libmvec" and arch != "x86_64":
-        pytest.skip("Vectorized libm calls are supported for x86 target only.")
+    if vec_lib == "libmvec" and (arch != "x86_64" or not _has_avx512f):
+        pytest.skip("libmvec requires x86_64 with avx512f")
     if math_fn in {"ceil", "fmod", "pow"}:
         if vec_lib != "libsleef":
             pytest.skip("extern_elementwise only supports libsleef")
