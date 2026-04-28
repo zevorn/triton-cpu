@@ -75,10 +75,7 @@ git clone https://github.com/triton-lang/triton-cpu.git
 cd triton-cpu
 git submodule update --init third_party/sleef
 
-# 方法 1：pip 安装（简易）
-pip install -e . --no-build-isolation -v
-
-# 方法 2：使用自定义 LLVM 构建目录进行 pip 安装（指向上面编译的 RISCV LLVM）
+# 使用上面构建的 RISCV LLVM 进行安装
 LLVM_SYSPATH=/path/to/llvm-project/build \
   pip install -e . --no-build-isolation -v
 
