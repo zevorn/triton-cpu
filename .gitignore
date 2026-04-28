@@ -98,3 +98,7 @@ docs/sg_execution_times.rst
 .DS_Store
 
 AGENTS.override.md
+
+# AI tool artifacts
+.codex
+.humanize/
