@@ -584,7 +584,7 @@ RVVM1 表示 SLEEF 使用 LMUL=1 的 RVV 向量寄存器组，这是一种与向
 populatePatternsForOp<math::SinOp>(patterns, gen("sin"), ...);
 populatePatternsForOp<math::CosOp>(patterns, gen("cos"), ...);
 populatePatternsForOp<math::ExpOp>(patterns, gen("exp"), ...);
-// ... 共 26 个数学操作
+// ... 共 27 个数学操作
 ```
 
 `SleefNameGenerator` 的 RVVM1 模式：

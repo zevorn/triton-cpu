@@ -231,3 +231,4 @@ The following data is from the state at which the RISC-V 64 backend implementati
 | RVV VP-intrinsic tests | 30 |
 | Model fragment tests | 32 (softmax 10 + layernorm 7 + MLP 6 + negative 9) |
 | QemuRunner methods | 9 (vector\_add×3 + softmax×2 + layernorm×2 + matmul + mlp) |
+| Implementation review iterations | 25 (19 base + 6 model fragments) |

@@ -231,3 +231,4 @@ for env_name in (
 | RVV VP-intrinsic 测试 | 30 |
 | 模型片段测试 | 32（softmax 10 + layernorm 7 + MLP 6 + 负向 9） |
 | QemuRunner 方法数 | 9（vector\_add×3 + softmax×2 + layernorm×2 + matmul + mlp） |
+| 实现评审迭代轮次 | 25（19 基础 + 6 模型片段） |
