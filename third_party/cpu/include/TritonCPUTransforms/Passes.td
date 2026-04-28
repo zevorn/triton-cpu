@@ -125,6 +125,21 @@ def ConvertDotToAMX : Pass<"triton-cpu-convert-dot-to-amx", "mlir::ModuleOp"> {
                              "mlir::triton::cpu::TritonCPUDialect"];
 }
 
+def ConvertDotToRVV : Pass<"triton-cpu-convert-dot-to-rvv", "mlir::ModuleOp"> {
+    let summary = "Convert dot product op to vector FMA for RISC-V targets.";
+    let description = [{
+        This pass lowers DotOp operations to vector FMA operations for
+        RISC-V targets with the V extension. LLVM's RISC-V backend
+        lowers the resulting vector ops to RVV instructions (vle/vse/vfmacc).
+    }];
+
+    let constructor = "mlir::triton::cpu::createConvertDotToRVV()";
+    let dependentDialects = ["mlir::arith::ArithDialect",
+                             "mlir::vector::VectorDialect",
+                             "mlir::triton::TritonDialect",
+                             "mlir::triton::cpu::TritonCPUDialect"];
+}
+
 def ConvertDotToFMA : Pass<"triton-cpu-convert-dot-to-fma", "mlir::ModuleOp"> {
     let summary = "Decompose dot product op to a series of FMA operations.";
     let description = [{ }];

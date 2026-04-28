@@ -235,12 +235,12 @@ private:
 
 class SleefNameGenerator {
 public:
-  SleefNameGenerator(StringRef baseName, unsigned ulp = 10)
-      : baseName(baseName), ulpSuffix(4, '\0') {
+  SleefNameGenerator(StringRef baseName, unsigned ulp = 10, bool rvvm1 = false)
+      : baseName(baseName), ulpSuffix(4, '\0'), useRvvm1(rvvm1) {
     if (ulp == 0) {
       ulpSuffix = "";
     } else {
-      char buf[5]; // 4 char suffix + '\0' added by snprintf
+      char buf[5];
       snprintf(buf, 5, "_u%02u", ulp);
       ulpSuffix = buf;
     }
@@ -250,6 +250,10 @@ public:
                          ValueRange /*operands*/) const {
     if (bitwidth != 32 && bitwidth != 64)
       return "";
+    if (useRvvm1) {
+      return "Sleef_" + baseName + (bitwidth == 32 ? "f" : "d") +
+             "x" + ulpSuffix + "rvvm1";
+    }
     unsigned vecSize = numel * bitwidth;
     if (vecSize < 128)
       return "";
@@ -257,9 +261,12 @@ public:
            std::to_string(numel) + ulpSuffix;
   }
 
+  bool isRvvm1() const { return useRvvm1; }
+
 private:
   std::string baseName;
   std::string ulpSuffix;
+  bool useRvvm1;
 };
 
 template <typename OpT>
@@ -347,8 +354,8 @@ void populatePatternsForOp(RewritePatternSet &patterns,
 struct MathToVecLibPass
     : public mlir::triton::cpu::impl::MathToVecLibBase<MathToVecLibPass> {
   MathToVecLibPass() = default;
-  // Default to 128-bit if no features are specified.
   size_t vec_size_in_bits = 128;
+  bool isRvv = false;
 
   explicit MathToVecLibPass(VecLib lib, std::set<std::string> cpu_features) {
     this->lib = lib;
@@ -356,10 +363,6 @@ struct MathToVecLibPass
   }
 
   void update_vec_size(std::set<std::string> &cpu_features) {
-    // TODO:
-    //  Refactor this as an independent function.
-    //  And improve this to support other x86 SIMD ISAs and also for arm SVE
-    //  (VLA)
     for (auto feature : cpu_features) {
       if (feature == "avx512f") {
         vec_size_in_bits = std::max<size_t>(vec_size_in_bits, 512);
@@ -368,9 +371,11 @@ struct MathToVecLibPass
       } else if (feature == "sse") {
         vec_size_in_bits = std::max<size_t>(vec_size_in_bits, 128);
       } else if (feature == "neon") {
-        // Arm NEON is fixed 128-bit SIMD ISA.
         vec_size_in_bits = 128;
         break;
+      } else if (feature == "v") {
+        isRvv = true;
+        vec_size_in_bits = std::max<size_t>(vec_size_in_bits, 128);
       }
     }
   }
@@ -393,15 +398,19 @@ struct MathToVecLibPass
       break;
     }
     case VecLib::Sleef: {
-      populateCommonPatterns<SleefNameGenerator>(patterns);
+      if (isRvv) {
+        populateSleefRvvPatterns(patterns);
+      } else {
+        populateCommonPatterns<SleefNameGenerator>(patterns);
+      }
       populatePatternsForOp<math::ExpM1Op>(
-          patterns, SleefNameGenerator("expm1"), vec_size_in_bits);
+          patterns, SleefNameGenerator("expm1", 10, isRvv), vec_size_in_bits);
       populatePatternsForOp<math::FloorOp>(
-          patterns, SleefNameGenerator("floor", /*ulp=*/0), vec_size_in_bits);
+          patterns, SleefNameGenerator("floor", 0, isRvv), vec_size_in_bits);
       populatePatternsForOp<math::SqrtOp>(
-          patterns, SleefNameGenerator("sqrt", /*ulp=*/5), vec_size_in_bits);
+          patterns, SleefNameGenerator("sqrt", 5, isRvv), vec_size_in_bits);
       populatePatternsForOp<math::TruncOp>(
-          patterns, SleefNameGenerator("trunc", /*ulp=*/0), vec_size_in_bits);
+          patterns, SleefNameGenerator("trunc", 0, isRvv), vec_size_in_bits);
       break;
     }
     }
@@ -413,6 +422,39 @@ struct MathToVecLibPass
 
     if (failed(applyPatternsGreedily(op, std::move(patterns))))
       signalPassFailure();
+  }
+
+  void populateSleefRvvPatterns(RewritePatternSet &patterns) const {
+    auto gen = [](StringRef name, unsigned ulp = 10) {
+      return SleefNameGenerator(name, ulp, /*rvvm1=*/true);
+    };
+    populatePatternsForOp<math::AcosOp>(patterns, gen("acos"), vec_size_in_bits);
+    populatePatternsForOp<math::AcoshOp>(patterns, gen("acosh"), vec_size_in_bits);
+    populatePatternsForOp<math::AsinOp>(patterns, gen("asin"), vec_size_in_bits);
+    populatePatternsForOp<math::AsinhOp>(patterns, gen("asinh"), vec_size_in_bits);
+    populatePatternsForOp<math::AtanOp>(patterns, gen("atan"), vec_size_in_bits);
+    populatePatternsForOp<math::AtanhOp>(patterns, gen("atanh"), vec_size_in_bits);
+    populatePatternsForOp<math::CbrtOp>(patterns, gen("cbrt"), vec_size_in_bits);
+    populatePatternsForOp<math::CosOp>(patterns, gen("cos"), vec_size_in_bits);
+    populatePatternsForOp<math::CoshOp>(patterns, gen("cosh"), vec_size_in_bits);
+    populatePatternsForOp<math::ErfOp>(patterns, gen("erf"), vec_size_in_bits);
+    populatePatternsForOp<math::ExpOp>(patterns, gen("exp"), vec_size_in_bits);
+    populatePatternsForOp<math::Exp2Op>(patterns, gen("exp2"), vec_size_in_bits);
+    populatePatternsForOp<math::LogOp>(patterns, gen("log"), vec_size_in_bits);
+    populatePatternsForOp<math::Log2Op>(patterns, gen("log2"), vec_size_in_bits);
+    populatePatternsForOp<math::Log10Op>(patterns, gen("log10"), vec_size_in_bits);
+    populatePatternsForOp<math::PowFOp>(patterns, gen("pow"), vec_size_in_bits);
+    populatePatternsForOp<math::SinOp>(patterns, gen("sin"), vec_size_in_bits);
+    populatePatternsForOp<math::SinhOp>(patterns, gen("sinh"), vec_size_in_bits);
+    populatePatternsForOp<math::TanOp>(patterns, gen("tan"), vec_size_in_bits);
+    populatePatternsForOp<math::TanhOp>(patterns, gen("tanh"), vec_size_in_bits);
+    populatePatternsForOp<math::Atan2Op>(patterns, gen("atan2"), vec_size_in_bits);
+    populatePatternsForOp<math::FmaOp>(patterns, gen("fma"), vec_size_in_bits);
+    populatePatternsForOp<math::CeilOp>(patterns, gen("ceil", 0), vec_size_in_bits);
+    populatePatternsForOp<math::CopySignOp>(patterns, gen("copysign", 0), vec_size_in_bits);
+    populatePatternsForOp<math::FPowIOp>(patterns, gen("powi", 0), vec_size_in_bits);
+    populatePatternsForOp<math::RoundEvenOp>(patterns, gen("rint", 0), vec_size_in_bits);
+    populatePatternsForOp<math::RoundOp>(patterns, gen("round", 0), vec_size_in_bits);
   }
 
   template <typename VecFnNameGenerator>
