@@ -91,6 +91,7 @@
 
 | 变量 | 用途 | 默认值 |
 |------|------|--------|
+| `TRITON_CPU_BACKEND` | 启用/选择 CPU 后端 | 未设置（默认 0） |
 | `TRITON_CPU_RISCV64_CC` | 交叉编译器路径 | 自动检测：`riscv64-linux-gnu-gcc` 或 `riscv64-unknown-linux-gnu-gcc` |
 | `TRITON_CPU_RISCV64_SYSROOT` | 交叉编译 sysroot 路径 | （无） |
 | `TRITON_CPU_RISCV64_RUNTIME_DIR` | riscv64 版 `libTritonCPURuntime.so` 所在路径 | （无） |

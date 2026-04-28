@@ -91,6 +91,7 @@ Requesting `+zvfh` without `+v` or `+zfh` triggers a hard error.
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
+| `TRITON_CPU_BACKEND` | Enable/select the CPU backend | Unset (default 0) |
 | `TRITON_CPU_RISCV64_CC` | Cross-compiler path | Auto-detect: `riscv64-linux-gnu-gcc` or `riscv64-unknown-linux-gnu-gcc` |
 | `TRITON_CPU_RISCV64_SYSROOT` | Cross-compilation sysroot path | (none) |
 | `TRITON_CPU_RISCV64_RUNTIME_DIR` | Path to riscv64 `libTritonCPURuntime.so` | (none) |
