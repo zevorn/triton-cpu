@@ -2,8 +2,8 @@
 
 Documentation is available in two languages:
 
-- **[中文文档 (Chinese)](zh/)** — 中文版本
-- **[English Documentation](en/)** — English version
+- **中文文档 (Chinese)** — 中文版本
+- **English Documentation** — English version
 
 ## Quick Links
 
