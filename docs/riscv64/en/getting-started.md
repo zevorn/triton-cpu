@@ -42,18 +42,59 @@ ls /usr/riscv64-linux-gnu/lib/libc.so.6
 export TRITON_CPU_RISCV64_SYSROOT=/path/to/riscv64-sysroot
 ```
 
+### LLVM with RISC-V Target
+
+Triton's prebuilt LLVM packages only include the X86/NVPTX/AMDGPU targets and do not include RISC-V. You must build LLVM from source with RISC-V support:
+
+```bash
+# Checkout the LLVM commit required by triton-cpu (see cmake/llvm-hash.txt)
+cd /path/to/llvm-project
+git checkout $(head -c 8 /path/to/triton-cpu/cmake/llvm-hash.txt)
+
+# Configure with RISCV target enabled
+cmake -S llvm -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLLVM_ENABLE_PROJECTS="mlir;lld" \
+  -DLLVM_TARGETS_TO_BUILD="X86;NVPTX;AMDGPU;RISCV" \
+  -DLLVM_ENABLE_ASSERTIONS=ON \
+  -DLLVM_ENABLE_RTTI=ON
+
+# Build (use -j4 on machines with <=32GB RAM to avoid OOM)
+ninja -C build -j4
+
+# Verify that RISC-V target is included
+build/bin/llc --version | grep riscv64
+# Expected output: riscv64   - 64-bit RISC-V
+```
+
+For compilation pipeline internals, see the [Architecture Document](architecture.md).
+
 ## Building Triton CPU
 
 ```bash
 git clone https://github.com/triton-lang/triton-cpu.git
 cd triton-cpu
+git submodule update --init third_party/sleef
 
-# Install Python dependencies and build
+# Method 1: pip install (simple)
 pip install -e . --no-build-isolation -v
+
+# Method 2: use custom LLVM build directory (point to the RISCV LLVM built above)
+LLVM_BUILD=/path/to/llvm-project/build
+cmake . -G Ninja -B build/riscv \
+  -DTRITON_CODEGEN_BACKENDS="nvidia;amd;cpu" \
+  -DLLVM_INCLUDE_DIRS=$LLVM_BUILD/include \
+  -DLLVM_LIBRARY_DIR=$LLVM_BUILD/lib \
+  -DMLIR_DIR=$LLVM_BUILD/lib/cmake/mlir \
+  -DLLD_DIR=$LLVM_BUILD/lib/cmake/lld \
+  -DCMAKE_CXX_FLAGS="-Wno-error=stringop-overflow"
+ninja -C build/riscv -j4
 
 # Verify build success
 TRITON_CPU_BACKEND=1 python -c "import triton; print('OK')"
 ```
+
+> **Note**: GCC 15+ produces a spurious `stringop-overflow` warning in `TritonGPUToLLVM/ControlFlowOpToLLVM.cpp`. `-Wno-error=stringop-overflow` is used to work around this issue.
 
 ## Building RISC-V SLEEF Math Library (Optional)
 

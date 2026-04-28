@@ -528,7 +528,7 @@ RVVM1 means SLEEF uses LMUL=1 RVV vector register groups, a vector-length-agnost
 
 #### 4.2.2 Compile-Time Pass Layer (MathToVecLib.cpp)
 
-When `isRvv == true`, `populateSleefRvvPatterns()` registers RVVM1 variants for 26 math functions. `SleefNameGenerator`'s RVVM1 mode:
+When `isRvv == true`, `populateSleefRvvPatterns()` registers RVVM1 variants for 27 math functions. `SleefNameGenerator`'s RVVM1 mode:
 
 ```cpp
 if (useRvvm1) {

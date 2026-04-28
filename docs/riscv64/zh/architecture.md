@@ -577,7 +577,7 @@ RVVM1 表示 SLEEF 使用 LMUL=1 的 RVV 向量寄存器组，这是一种与向
 
 #### 4.2.2 编译时 pass 层（MathToVecLib.cpp）
 
-当 `isRvv == true` 时，`populateSleefRvvPatterns()` 注册了 26 个数学函数的 RVVM1 变体：
+当 `isRvv == true` 时，`populateSleefRvvPatterns()` 注册了 27 个数学函数的 RVVM1 变体：
 
 ```cpp
 // 每个函数都使用 SleefNameGenerator("name", ulp, /*rvvm1=*/true)

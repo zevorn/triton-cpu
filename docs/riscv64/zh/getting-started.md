@@ -41,18 +41,59 @@ ls /usr/riscv64-linux-gnu/lib/libc.so.6
 export TRITON_CPU_RISCV64_SYSROOT=/path/to/riscv64-sysroot
 ```
 
+### 包含 RISC-V 目标的 LLVM
+
+Triton 预编译的 LLVM 包仅包含 X86/NVPTX/AMDGPU 目标，不含 RISC-V。必须从源码构建带 RISC-V 的 LLVM：
+
+```bash
+# 切换到 triton-cpu 所需的 LLVM 提交（见 cmake/llvm-hash.txt）
+cd /path/to/llvm-project
+git checkout $(head -c 8 /path/to/triton-cpu/cmake/llvm-hash.txt)
+
+# 配置，启用 RISCV 目标
+cmake -S llvm -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLLVM_ENABLE_PROJECTS="mlir;lld" \
+  -DLLVM_TARGETS_TO_BUILD="X86;NVPTX;AMDGPU;RISCV" \
+  -DLLVM_ENABLE_ASSERTIONS=ON \
+  -DLLVM_ENABLE_RTTI=ON
+
+# 编译（内存 <=32GB 的机器建议 -j4 避免 OOM）
+ninja -C build -j4
+
+# 验证 RISC-V 目标已包含
+build/bin/llc --version | grep riscv64
+# 预期输出: riscv64   - 64-bit RISC-V
+```
+
+编译流水线的内部设计见 [架构文档](architecture.md)。
+
 ## 构建 Triton CPU
 
 ```bash
 git clone https://github.com/triton-lang/triton-cpu.git
 cd triton-cpu
+git submodule update --init third_party/sleef
 
-# 安装 Python 依赖并构建
+# 方法 1：pip 安装（简易）
 pip install -e . --no-build-isolation -v
+
+# 方法 2：使用自定义 LLVM 构建目录（指向上面编译的 RISCV LLVM）
+LLVM_BUILD=/path/to/llvm-project/build
+cmake . -G Ninja -B build/riscv \
+  -DTRITON_CODEGEN_BACKENDS="nvidia;amd;cpu" \
+  -DLLVM_INCLUDE_DIRS=$LLVM_BUILD/include \
+  -DLLVM_LIBRARY_DIR=$LLVM_BUILD/lib \
+  -DMLIR_DIR=$LLVM_BUILD/lib/cmake/mlir \
+  -DLLD_DIR=$LLVM_BUILD/lib/cmake/lld \
+  -DCMAKE_CXX_FLAGS="-Wno-error=stringop-overflow"
+ninja -C build/riscv -j4
 
 # 验证构建成功
 TRITON_CPU_BACKEND=1 python -c "import triton; print('OK')"
 ```
+
+> **注意**: GCC 15+ 会在 `TritonGPUToLLVM/ControlFlowOpToLLVM.cpp` 中产生误报的 `stringop-overflow` 警告。`-Wno-error=stringop-overflow` 用于规避此问题。
 
 ## 构建 RISC-V SLEEF 数学库（可选）
 

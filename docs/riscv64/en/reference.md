@@ -136,33 +136,28 @@ Changing SLEEF directory, sysroot, or other environment variables automatically 
 
 ### 4.1 Driver Templates
 
-| Template | Purpose | Kernel signature |
-|----------|---------|-----------------|
-| `_VECTOR_ADD_DRIVER` | Single-threaded vector add | `(float*, float*, float*, int, pid, ...)` |
-| `_VECTOR_ADD_OMP_DRIVER` | Multi-threaded vector add | Same + OpenMP |
-| `_BF16_DRIVER` | BF16 vector add | `(uint16_t*, uint16_t*, uint16_t*, ...)` |
-| `_FP16_DRIVER` | FP16 vector add | `(_Float16*, _Float16*, _Float16*, ...)` |
-| `_SOFTMAX_DRIVER` | Softmax | `(float* out, float* in, int n_cols, ...)` |
-| `_SOFTMAX_OMP_DRIVER` | Multi-threaded Softmax | Same + OpenMP |
-| `_LAYERNORM_DRIVER` | LayerNorm forward | `(X, Y, W, B, Mean, Rstd, ...)` |
-| `_LAYERNORM_OMP_DRIVER` | Multi-threaded LayerNorm | Same + OpenMP |
-| `_MATMUL_DRIVER` | Matrix multiply | `(float* a, float* b, float* c, M, N, K, strides..., pid, ...)` |
-| `_MLP_DRIVER` | MLP 3-stage pipeline | matmul1 → GeLU → matmul2 |
+`QemuRunner` generates C driver programs for each test scenario. `_VECTOR_ADD_DRIVER` and `_VECTOR_ADD_OMP_DRIVER` are module-level global strings; the remaining templates are defined locally within their respective methods.
 
-### 4.2 API Methods
+| Global template | Purpose |
+|----------------|---------|
+| `_VECTOR_ADD_DRIVER` | Single-threaded f32 vector add |
+| `_VECTOR_ADD_OMP_DRIVER` | Multi-threaded f32 vector add (OpenMP) |
 
-| Method | Purpose | Parameters |
-|--------|---------|------------|
-| `run_vector_add()` | Vector add correctness | kernel\_so\_bytes, kernel\_name, n, block\_size |
-| `run_vector_add_omp()` | Multi-threaded vector add | Same + num\_threads |
-| `run_bf16_vector_add()` | BF16 vector add | kernel\_so\_bytes, kernel\_name, n, block\_size |
-| `run_fp16_vector_add()` | FP16 vector add | kernel\_so\_bytes, kernel\_name, n, block\_size |
-| `run_softmax()` | Softmax correctness | kernel\_so\_bytes, kernel\_name, n\_rows, n\_cols, block\_size |
-| `run_softmax_omp()` | Multi-threaded Softmax | Same + num\_threads |
-| `run_layernorm_fwd()` | LayerNorm forward | kernel\_so\_bytes, kernel\_name, M, N, block\_size |
-| `run_layernorm_fwd_omp()` | Multi-threaded LayerNorm | Same + num\_threads |
-| `run_matmul()` | Matrix multiply | kernel\_so\_bytes, kernel\_name, M, N, K, block\_m/n/k |
-| `run_mlp()` | MLP end-to-end | mm1/gelu/mm2 so\_bytes + names, M, K, H, N |
+### 4.2 Public Method Signatures
+
+All public methods of `QemuRunner`, with signatures and return values extracted from `third_party/cpu/backend/qemu_runner.py`.
+
+| Method | Purpose | Signature | Return value |
+|--------|---------|-----------|-------------|
+| `run_vector_add` | f32 vector add correctness | `(kernel_so_bytes, kernel_name, n=1024, block_size=1024, base_offset_bytes=0)` | `(out, expected)` — two `np.ndarray[f32]` |
+| `run_vector_add_omp` | Multi-threaded f32 vector add | `(kernel_so_bytes, kernel_name, n=4096, block_size=32, num_threads=4)` | `(out, expected)` — two `np.ndarray[f32]` |
+| `run_typed_vector_add` | Multi-type vector add (bf16/fp16) | `(kernel_so_bytes, kernel_name, dtype, n=128, block_size=32)` | `(result, expected)` — for `"bf16"`: f32 decoded values; for `"fp16"`: fp16 values |
+| `run_matmul` | Matrix multiply correctness | `(kernel_so_bytes, kernel_name, M, N, K, block_m=16, block_n=16)` | `(result, expected)` — two `np.ndarray[f32]`, shape `(M, N)` |
+| `run_softmax` | Softmax correctness | `(kernel_so_bytes, kernel_name, n_rows=4, n_cols=128, block_size=128, input_data=None)` | `(out, expected)` — two `np.ndarray[f32]`, shape `(n_rows, n_cols)` |
+| `run_softmax_omp` | Multi-threaded Softmax | `(kernel_so_bytes, kernel_name, n_rows=64, n_cols=128, block_size=128, num_threads=4, input_data=None)` | `(out, expected)` — two `np.ndarray[f32]`, shape `(n_rows, n_cols)` |
+| `run_layernorm_fwd` | LayerNorm forward | `(kernel_so_bytes, kernel_name, M=4, N=128, eps=1e-5, block_size=128)` | `(out_y, out_mean, out_rstd, exp_y, exp_mean, exp_rstd)` — 6 `np.ndarray[f32]` |
+| `run_layernorm_fwd_omp` | Multi-threaded LayerNorm | `(kernel_so_bytes, kernel_name, M=32, N=128, eps=1e-5, block_size=128, num_threads=4)` | `(out_y, out_mean, out_rstd, exp_y, exp_mean, exp_rstd)` — 6 `np.ndarray[f32]` |
+| `run_mlp` | MLP end-to-end (matmul→GeLU→matmul) | `(matmul1_so_bytes, matmul1_name, gelu_so_bytes, gelu_name, matmul2_so_bytes, matmul2_name, M=16, K=64, H=128, N=64, block_m=16, block_n=16, block_k=16, gelu_block=128, x_shape=None, w1_shape=None, w2_shape=None)` | `(out, expected)` — two `np.ndarray[f32]`, shape `(M, N)` |
 
 ---
 
@@ -200,3 +195,39 @@ Changing SLEEF directory, sysroot, or other environment variables automatically 
 | BF16 | add/sub/mul/neg + cvt (bfloat16 bit ops) |
 | FP16 | add/sub/mul/neg/fabs |
 | RVV VP-intrinsic | 6 ops x 5 shapes (scalable vectors) |
+
+---
+
+## 6. Implementation Status Snapshot
+
+The following data is from the state at which the RISC-V 64 backend implementation was completed, preserved as a historical reference.
+
+### Feature Completion Status
+
+| Feature area | Status | Key evidence |
+|-------------|--------|-------------|
+| QEMU extension verification | Complete | 27 qemu extension tests (max/rv64/rva23u64/SIGILL/zvfh) |
+| Dynamic -march mapping | Complete | Mapping + unknown feature fallback + dependency validation + GCC validation |
+| BF16 conditional compilation | Complete | Baseline FP32 promotion + zfbfmin fcvt instructions + qemu correctness |
+| FP16 conditional compilation | Complete | Baseline FP32 promotion + zfh fadd.h instructions + qemu correctness |
+| RVV vector optimization | Complete | ConvertDotToRVV 170 LOC + 1303 RVV instructions + matmul qemu |
+| SLEEF RVVM1 | Complete | Symbol generation + 9-step validation chain + sin/cos/exp/log qemu |
+| Parametric test framework | Complete | 1200 parametric tests (202 operators x 5 shapes) + 30 RVV + BF16/FP16 |
+| QemuRunner infrastructure | Complete | Dynamic march + cache keys (including SLEEF\_DIR) |
+| Integration tests pass | Complete | test\_opt 2 pass + test\_math 1656 pass + riscv64 1319 pass |
+
+### Key Metrics
+
+| Metric | Value |
+|--------|-------|
+| Lines of code added | ~4 200 |
+| Files modified | 22 |
+| New C++ (ConvertDotToRVV) | 187 LOC |
+| New Python tests | ~3 600 LOC |
+| New documentation | ~600 LOC |
+| riscv64 total tests | 1 352 (including conditional skips) |
+| x86 test\_math pass | 1 656 |
+| Parametric operators | 202 |
+| RVV VP-intrinsic tests | 30 |
+| Model fragment tests | 32 (softmax 10 + layernorm 7 + MLP 6 + negative 9) |
+| QemuRunner methods | 9 (vector\_add×3 + softmax×2 + layernorm×2 + matmul + mlp) |

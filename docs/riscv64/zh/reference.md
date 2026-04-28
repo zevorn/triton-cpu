@@ -136,33 +136,28 @@ for env_name in (
 
 ### 4.1 驱动模板
 
-| 模板 | 用途 | kernel 签名 |
-|------|------|-------------|
-| `_VECTOR_ADD_DRIVER` | 单线程向量加法 | `(float*, float*, float*, int, pid, ...)` |
-| `_VECTOR_ADD_OMP_DRIVER` | 多线程向量加法 | 同上，+ OpenMP |
-| `_BF16_DRIVER` | BF16 向量加法 | `(uint16_t*, uint16_t*, uint16_t*, ...)` |
-| `_FP16_DRIVER` | FP16 向量加法 | `(_Float16*, _Float16*, _Float16*, ...)` |
-| `_SOFTMAX_DRIVER` | Softmax | `(float* out, float* in, int n_cols, ...)` |
-| `_SOFTMAX_OMP_DRIVER` | 多线程 Softmax | 同上，+ OpenMP |
-| `_LAYERNORM_DRIVER` | LayerNorm 前向 | `(X, Y, W, B, Mean, Rstd, ...)` |
-| `_LAYERNORM_OMP_DRIVER` | 多线程 LayerNorm | 同上，+ OpenMP |
-| `_MATMUL_DRIVER` | 矩阵乘法 | `(float* a, float* b, float* c, M, N, K, strides..., pid, ...)` |
-| `_MLP_DRIVER` | MLP 三阶段流水线 | matmul1 → GeLU → matmul2 |
+`QemuRunner` 为每种测试场景生成 C 驱动程序。其中 `_VECTOR_ADD_DRIVER` 和 `_VECTOR_ADD_OMP_DRIVER` 是模块级全局字符串；其余模板定义在各方法内部。
 
-### 4.2 API 方法
+| 全局模板 | 用途 |
+|---------|------|
+| `_VECTOR_ADD_DRIVER` | 单线程 f32 向量加法 |
+| `_VECTOR_ADD_OMP_DRIVER` | 多线程 f32 向量加法（OpenMP） |
 
-| 方法 | 用途 | 参数 |
-|------|------|------|
-| `run_vector_add()` | 向量加法正确性 | kernel\_so\_bytes, kernel\_name, n, block\_size |
-| `run_vector_add_omp()` | 多线程向量加法 | 同上 + num\_threads |
-| `run_bf16_vector_add()` | BF16 向量加法 | kernel\_so\_bytes, kernel\_name, n, block\_size |
-| `run_fp16_vector_add()` | FP16 向量加法 | kernel\_so\_bytes, kernel\_name, n, block\_size |
-| `run_softmax()` | Softmax 正确性 | kernel\_so\_bytes, kernel\_name, n\_rows, n\_cols, block\_size |
-| `run_softmax_omp()` | 多线程 Softmax | 同上 + num\_threads |
-| `run_layernorm_fwd()` | LayerNorm 前向 | kernel\_so\_bytes, kernel\_name, M, N, block\_size |
-| `run_layernorm_fwd_omp()` | 多线程 LayerNorm | 同上 + num\_threads |
-| `run_matmul()` | 矩阵乘法 | kernel\_so\_bytes, kernel\_name, M, N, K, block\_m/n/k |
-| `run_mlp()` | MLP 端到端 | mm1/gelu/mm2 的 so\_bytes + names, M, K, H, N |
+### 4.2 公开方法签名
+
+以下为 `QemuRunner` 的全部公开方法，签名和返回值从 `third_party/cpu/backend/qemu_runner.py` 提取。
+
+| 方法 | 用途 | 签名 | 返回值 |
+|------|------|------|--------|
+| `run_vector_add` | f32 向量加法正确性 | `(kernel_so_bytes, kernel_name, n=1024, block_size=1024, base_offset_bytes=0)` | `(out, expected)` — 两个 `np.ndarray[f32]` |
+| `run_vector_add_omp` | 多线程 f32 向量加法 | `(kernel_so_bytes, kernel_name, n=4096, block_size=32, num_threads=4)` | `(out, expected)` — 两个 `np.ndarray[f32]` |
+| `run_typed_vector_add` | 多类型向量加法（bf16/fp16） | `(kernel_so_bytes, kernel_name, dtype, n=128, block_size=32)` | `(result, expected)` — dtype 为 `"bf16"` 时返回 f32 解码值；`"fp16"` 时返回 fp16 值 |
+| `run_matmul` | 矩阵乘法正确性 | `(kernel_so_bytes, kernel_name, M, N, K, block_m=16, block_n=16)` | `(result, expected)` — 两个 `np.ndarray[f32]`，shape `(M, N)` |
+| `run_softmax` | Softmax 正确性 | `(kernel_so_bytes, kernel_name, n_rows=4, n_cols=128, block_size=128, input_data=None)` | `(out, expected)` — 两个 `np.ndarray[f32]`，shape `(n_rows, n_cols)` |
+| `run_softmax_omp` | 多线程 Softmax | `(kernel_so_bytes, kernel_name, n_rows=64, n_cols=128, block_size=128, num_threads=4, input_data=None)` | `(out, expected)` — 两个 `np.ndarray[f32]`，shape `(n_rows, n_cols)` |
+| `run_layernorm_fwd` | LayerNorm 前向 | `(kernel_so_bytes, kernel_name, M=4, N=128, eps=1e-5, block_size=128)` | `(out_y, out_mean, out_rstd, exp_y, exp_mean, exp_rstd)` — 6 个 `np.ndarray[f32]` |
+| `run_layernorm_fwd_omp` | 多线程 LayerNorm | `(kernel_so_bytes, kernel_name, M=32, N=128, eps=1e-5, block_size=128, num_threads=4)` | `(out_y, out_mean, out_rstd, exp_y, exp_mean, exp_rstd)` — 6 个 `np.ndarray[f32]` |
+| `run_mlp` | MLP 端到端（matmul→GeLU→matmul） | `(matmul1_so_bytes, matmul1_name, gelu_so_bytes, gelu_name, matmul2_so_bytes, matmul2_name, M=16, K=64, H=128, N=64, block_m=16, block_n=16, block_k=16, gelu_block=128, x_shape=None, w1_shape=None, w2_shape=None)` | `(out, expected)` — 两个 `np.ndarray[f32]`，shape `(M, N)` |
 
 ---
 
@@ -200,3 +195,39 @@ for env_name in (
 | BF16 | add/sub/mul/neg + cvt（bfloat16 位操作） |
 | FP16 | add/sub/mul/neg/fabs |
 | RVV VP-intrinsic | 6 ops x 5 shapes（可伸缩向量） |
+
+---
+
+## 6. 实现状态快照
+
+以下数据来自 RISC-V 64 后端实现完成时的状态记录，作为历史参考。
+
+### 功能达成状态
+
+| 功能领域 | 状态 | 关键证据 |
+|---------|------|----------|
+| QEMU 扩展验证 | 完成 | 27 个 qemu 扩展测试（max/rv64/rva23u64/SIGILL/zvfh） |
+| 动态 -march 映射 | 完成 | 映射 + 未知特征回退 + 依赖验证 + GCC 验证 |
+| BF16 条件编译 | 完成 | 基线 FP32 提升 + zfbfmin fcvt 指令 + qemu 正确性 |
+| FP16 条件编译 | 完成 | 基线 FP32 提升 + zfh fadd.h 指令 + qemu 正确性 |
+| RVV 向量优化 | 完成 | ConvertDotToRVV 170 LOC + 1303 RVV 指令 + matmul qemu |
+| SLEEF RVVM1 | 完成 | 符号生成 + 9 步验证链 + sin/cos/exp/log qemu |
+| 参数化测试框架 | 完成 | 1200 参数化测试（202 算子 x 5 形状）+ 30 RVV + BF16/FP16 |
+| QemuRunner 基础设施 | 完成 | 动态 march + 缓存键（含 SLEEF\_DIR） |
+| 集成测试通过 | 完成 | test\_opt 2 通过 + test\_math 1656 通过 + riscv64 1319 通过 |
+
+### 关键指标
+
+| 指标 | 数值 |
+|------|------|
+| 新增代码行数 | ~4 200 |
+| 修改文件数 | 22 |
+| 新增 C++（ConvertDotToRVV） | 187 LOC |
+| 新增 Python 测试 | ~3 600 LOC |
+| 新增文档 | ~600 LOC |
+| riscv64 测试总数 | 1 352（含条件跳过） |
+| x86 test\_math 通过 | 1 656 |
+| 参数化算子数 | 202 |
+| RVV VP-intrinsic 测试 | 30 |
+| 模型片段测试 | 32（softmax 10 + layernorm 7 + MLP 6 + 负向 9） |
+| QemuRunner 方法数 | 9（vector\_add×3 + softmax×2 + layernorm×2 + matmul + mlp） |
