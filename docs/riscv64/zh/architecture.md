@@ -1,4 +1,4 @@
-# Triton CPU 后端 RISC-V 64 技术深度剖析
+# Triton CPU 后端 RISC-V 64 架构文档
 
 > 目标读者：具备 LLVM 后端开发经验（熟悉 LLVM IR、SelectionDAG、指令选择、寄存器分配）、了解 GCC/Clang 交叉编译工具链和 RISC-V ISA/RVV 向量扩展基础、对 MLIR 概念有高层次认知，但不了解 Triton 的工程师。
 
@@ -80,6 +80,51 @@ Triton 本质上是一个**领域特定的编译前端**，它：
 - 由 LLVM 完成指令选择、寄存器分配、机器代码生成
 
 区别在于，Triton IR 原生就是**向量化、块级并行**的，而 LLVM IR 通常从标量语义开始。
+
+### 1.5 riscv64 后端概述
+
+riscv64 后端使 triton-cpu 能够将 Triton kernel 编译为 RISC-V 64 位机器码。支持特性：
+
+- **基线指令集**: `rv64gc`（`+m,+a,+f,+d,+c`），ABI 为 `lp64d`
+- **RVV 向量优化**: `+v` 目标通过 ConvertDotToRVV pass 将矩阵乘降级到向量 FMA 操作
+- **SLEEF RVVM1 数学库**: `+v` 目标使用 RVVM1 向量化数学函数
+- **BF16/FP16 条件编译**: 根据 `+zfbfmin`/`+zfh` 扩展选择硬件路径或 FP32 回退
+- **交叉编译**: 从 x86\_64 宿主生成 riscv64 目标产物
+- **执行验证**: 通过 `qemu-riscv64` 用户态模拟运行
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                Triton Compilation Pipeline (riscv64)                │
+├─────────────────────────────────────────────────────────────────────┤
+│                                                                     │
+│  @triton.jit  Python kernel                                         │
+│       │                                                             │
+│       v                                                             │
+│  ┌──────────┐   ┌──────────┐   ┌───────────────┐                    │
+│  │ make_ttir│──>│make_ttcir│──>│ make_tttcir   │                    │
+│  │ Triton IR│   │TritonCPU │   │ Target Passes │                    │
+│  └──────────┘   └──────────┘   │               │                    │
+│                                │ ┌───────────┐ │                    │
+│                                │ │ConvertDot │ │  <── +v 时激活      │
+│                                │ │  ToRVV    │ │                    │
+│                                │ └───────────┘ │                    │
+│                                │ ┌───────────┐ │                    │
+│                                │ │BF16 Policy│ │  <── +zfbfmin      │
+│                                │ │FP16 Policy│ │  <── +zfh          │
+│       ┌────────────────────────│ └───────────┘ │                    │
+│       │                        └───────────────┘                    │
+│       v                                                             │
+│  ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐          │
+│  │make_llir │──>│ make_asm │──>│ make_so  │──>│  qemu    │          │
+│  │LLVM IR   │   │RISC-V asm│   │cross-link│   │execution │          │
+│  │┌────────┐│   │          │   │-march=   │   │-cpu max  │          │
+│  ││MathTo  ││   │ vsetvli  │   │ rv64gcv  │   │          │          │
+│  ││VecLib  ││   │ vle32.v  │   │-lsleef   │   │          │          │
+│  ││(RVVM1) ││   │ vfmadd   │   │(optional)│   │          │          │
+│  │└────────┘│   │          │   │          │   │          │          │
+│  └──────────┘   └──────────┘   └──────────┘   └──────────┘          │
+└─────────────────────────────────────────────────────────────────────┘
+```
 
 ---
 
@@ -295,41 +340,16 @@ x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
 不带 mask 时直接变成普通的 LLVM `load` 指令。在 RISC-V 后端，`llvm.masked.load` 最终由 LLVM 的 RVV 后端降级为 `vle32.v` + `vmerge` 或基于 mask 的条件加载指令。
 
-### 3.2 `tl.dot` → 循环 + FMA（ConvertDotToRVV）
+### 3.2 `tl.dot` → 循环 + FMA
 
 `tl.dot(a, b)` 是矩阵乘法的核心算子。在 `make_tttcir()` 阶段，它按以下优先级被转换：
 
 1. **ConvertDotToAMX**（x86 AMX 扩展）
 2. **ConvertDotToFMA**（x86 AVX512）
-3. **ConvertDotToRVV**（RISC-V RVV，本节重点）
+3. **ConvertDotToRVV**（RISC-V RVV，详见 [4.1 节](#41-convertdottorrvv-pass)）
 4. **ConvertDotGeneric**（通用回退，展开为标量循环）
 
-ConvertDotToRVV 将一个 `cpu::DotOp`（形状 `[M, K] x [K, N] → [M, N]`）展开为：
-
-```cpp
-// 对于 M=4, K=4, N=16 的情况
-for (m = 0; m < M; m++) {
-    accRow[m] = vector.extract acc[m]       // 提取累加器的一行 <N x f32>
-}
-for (m = 0; m < M; m++) {
-    for (k = 0; k < K; k++) {
-        lhsElem = vector.extract lhs[m, k]   // 提取标量 f32
-        lhsSplat = vector.broadcast lhsElem   // 广播为 <N x f32>
-        rhsRow = vector.extract rhs[k]        // 提取 <N x f32>
-        accRow[m] = vector.fma(lhsSplat, rhsRow, accRow[m])  // FMA
-    }
-}
-```
-
-这段 MLIR 最终经过 LLVM 后端变为 RVV 指令：
-
-```asm
-    vsetvli  a0, zero, e32, m1, ta, ma    # 设置向量长度
-    vle32.v  v8, (a1)                       # 加载 rhs 行
-    vfmacc.vf v16, fa0, v8                 # 标量 * 向量 + 累加
-```
-
-**重要限制**：ConvertDotToRVV 目前只支持 `f32` 和 `f64` 类型。对于 `i8` 等整数类型，该 pass 会跳过（`isSupportedRvvFloat()` 返回 false），回退到 ConvertDotGeneric。
+ConvertDotToRVV 将一个 `cpu::DotOp`（形状 `[M, K] x [K, N] → [M, N]`）展开为行级向量 FMA 操作，LLVM 后端将其映射为 RVV 的 `vfmacc.vf` 指令。详细设计见 [4.1 节](#41-convertdottorrvv-pass)。
 
 ### 3.3 `tl.program_id` → 函数参数
 
@@ -356,14 +376,12 @@ amendedInputTy.push_back(ui32_ty);    // gridZ
 // Utility.cpp
 Value getProgramId(FunctionOpInterface funcOp, int axis) {
     auto args = funcOp.getArguments();
-    // 倒数第 6 个到倒数第 4 个参数是 pid0, pid1, pid2
     auto argIdx = args.size() - 6 + axis;
     return args[argIdx];
 }
 
 Value getNumPrograms(FunctionOpInterface funcOp, int axis) {
     auto args = funcOp.getArguments();
-    // 倒数第 3 个到最后一个参数是 gridX, gridY, gridZ
     auto argIdx = args.size() - 3 + axis;
     return args[argIdx];
 }
@@ -406,15 +424,7 @@ tl.exp(x)
             → func.call @expf(%scalar)             # 标量 libm
 ```
 
-`MathToVecLibPass` 的 SLEEF RVVM1 分支使用特殊的命名约定：
-
-```cpp
-// SleefNameGenerator for RVV：
-// "Sleef_" + baseName + ("f" for f32 | "d" for f64) + "x" + ulpSuffix + "rvvm1"
-// 例如：Sleef_expfx_u10rvvm1  = exp, f32, ulp<10, rvvm1 向量寄存器组
-```
-
-RVVM1 表示 SLEEF 使用 LMUL=1 的 RVV 向量寄存器组，这是一种与向量长度无关（VLA）的 ABI。
+SLEEF RVVM1 集成的详细设计见 [4.2 节](#42-sleef-rvvm1-数学库集成)。
 
 ### 3.6 Reduction ops（`tl.sum`, `tl.max`）→ 向量规约
 
@@ -439,14 +449,40 @@ total = tl.sum(values, axis=0)
 
 ## 4. RISC-V 目标特化
 
-### 4.1 ConvertDotToRVV pass 的工作原理
+### 4.1 ConvertDotToRVV pass
 
 该 pass 位于 `third_party/cpu/lib/TritonCPUTransforms/ConvertDotOp/ConvertDotToRVV.cpp`，是 RISC-V 上 `tl.dot` 的核心优化。
+
+#### 4.1.1 与现有 ConvertDot Pass 的比较
+
+ConvertDotToRVV 与 ConvertDotToFMA（x86，445 行）共享相同的高层策略：
+
+1. 遍历 `DotOp` 操作，通过候选检查函数找到候选
+2. 分析内存缓冲区：`findInputBuffer()` 处理 LHS/RHS
+3. 检查累加器循环携带：`isLoopCarriedAcc()`
+4. 逐行降级为 FMA：提取 LHS 标量，广播为 N 宽向量，与 RHS 行进行乘加累加
+
+关键差异：FMA 针对定宽 x86 SIMD（SSE/AVX），LLVM 对 x86（直接指令选择）和 RISC-V（vsetvli + RVV 指令选择）使用不同的后端策略。
+
+ConvertDotToAMX（x86，875 行）则复杂得多，使用硬件 tile 寄存器、显式 tile 大小约束和 VNNI 编码。RVV 没有 tile 寄存器，向量 FMA 方法更简单。
+
+#### 4.1.2 工作原理
 
 **匹配条件**（`isRvvCandidate`）：
 1. 输入必须是 2D 向量（`rank == 2`）
 2. 所有元素类型必须是 `f32` 或 `f64`（`isSupportedRvvFloat`）
 3. 不要求特定的 shape 大小
+
+**支持的类型和形状**：
+
+| 元素类型 | 支持 | 备注 |
+|----------|------|------|
+| f32 | 是 | 主要目标；通过 qemu 测试 16x16 分块 |
+| f64 | 是 | 被 `checkRvvElemTypes()` 接受 |
+| i8/i16/i32/i64 | 否 | 拒绝，回退到 ConvertDotGeneric |
+| f16/bf16 | 否 | 拒绝，回退到 ConvertDotGeneric |
+
+分块形状：任何 rank-2 的 2D DotOp。该 pass 不施加分块大小约束；LLVM 通过 `vsetvli` 驱动的条带挖掘处理任意向量宽度。
 
 **转换策略**（`convertRvvCandidate`）：
 
@@ -474,11 +510,72 @@ for m in 0..M:
 
 **环回累加器优化**：`isLoopCarriedAcc()` 检测累加器是否在循环中被反复更新（如 matmul 的 K 维循环），如果是，累加器值可以保持在寄存器中，避免重复 load/store。
 
+#### 4.1.3 VLEN 无关性与 RVV 指令生成
+
+该 pass 使用与 DotOp 分块维度匹配的**定宽**向量类型发出 MLIR `vector` 方言操作。LLVM 的 RISC-V 后端随后：
+
+1. 在运行时通过 `csrr vlenb` 查询 VLEN
+2. 插入 `vsetvli`/`vsetivli` 配置元素宽度和分组乘数
+3. 当 MLIR 向量宽度超过硬件 VLEN 时生成条带挖掘循环
+4. 将向量操作映射为 RVV 指令：
+   - `vector::BroadcastOp` + `vector::FMAOp` → `vfmadd.vf` 或 `vfmacc.vf`
+   - 向量加载 → `vle32.v` / `vle64.v`
+   - 向量存储 → `vse32.v` / `vse64.v`
+
+这种委托给 LLVM 的方式是有意为之的：避免在 pass 中硬编码 VLEN 假设，同时确保生成的代码能适应任何支持 RVV 的硬件。
+
+**观察到的汇编证据**（16x16 f32 分块，QEMU VLEN=1024）：
+- `csrr vlenb`：运行时 VLEN 查询
+- `vsetivli zero, 16, e32, m4`：配置 16 个 f32 元素，LMUL=4
+- `vle32.v v*, (addr)`：向量加载
+- `vfmadd.vf v*, fa*, v*`：标量广播 FMA
+- `vse32.v v*, (addr)`：向量存储
+
+总计：一个 Triton 矩阵乘 kernel 含 1303 条 RVV 指令；基线 rv64gc 为 0 条。
+
+#### 4.1.4 MemBuffer 使用
+
+在候选分析过程中对 LHS 和 RHS 均调用 `findInputBuffer()`。产生的 `MemBuffer` 结构体（包含 memref、索引、步长和转置信息）存储在候选中，但当前未被 `convertRvvCandidate()` 使用。这与 FMA 模式一致，即缓冲区分析用于候选选择，而实际降级使用 MLIR 向量 extract/insert 操作而非直接 memref 访问。
+
+未来优化方向：缓冲区感知的降级可以在 DotOp 输入来自简单连续读取时消除冗余的 load/store 对。
+
+#### 4.1.5 回退行为
+
+| 条件 | 结果 |
+|------|------|
+| 目标特征中无 `+v` | ConvertDotToRVV 不在管线中激活 |
+| 整数元素类型 | 候选被拒绝；回退到 ConvertDotGeneric |
+| f16/bf16 元素类型 | 候选被拒绝；回退到 ConvertDotGeneric |
+| 非 2D 输入 | 候选被拒绝；回退到 ConvertDotGeneric |
+| 未知目标特征 | 特征清理移除 `v`；pass 不激活 |
+
 ### 4.2 SLEEF RVVM1 数学库集成
 
-SLEEF（SIMD Library for Evaluating Elementary Functions）为 RVV 提供了向量化的数学函数实现。集成涉及三个层面：
+SLEEF（SIMD Library for Evaluating Elementary Functions）为 RVV 提供了向量化的数学函数实现。集成涉及三个层面。
 
-**编译时 pass 层（MathToVecLib.cpp）**：
+#### 4.2.1 SLEEF RVVM1 架构
+
+SLEEF 的 RVVM1 使用与定宽 SIMD 不同的命名约定和向量类型：
+
+| 定宽（SSE/AVX/NEON） | RVVM1（可伸缩） |
+|----------------------|------------------|
+| `Sleef_sinf4_u10` | `Sleef_sinfx_u10rvvm1` |
+| `Sleef_cosd2_u10` | `Sleef_cosdx_u10rvvm1` |
+| `Sleef_expf8_u10` | `Sleef_expfx_u10rvvm1` |
+
+关键差异：
+- 定宽：名称中包含元素数量（`f4`、`d2`、`f8`）
+- RVVM1：无元素数量，使用 `x` 占位 + `rvvm1` 后缀
+- RVVM2：使用 `rvvm2` 后缀（LMUL=2，更高吞吐量）
+
+RVVM1 使用 RISC-V 可伸缩向量类型：
+- `vfloat32m1_t` 用于 f32（LMUL=1）
+- `vfloat64m1_t` 用于 f64（LMUL=1）
+- `vint32m1_t` 用于 i32（LMUL=1）
+
+RVVM1 表示 SLEEF 使用 LMUL=1 的 RVV 向量寄存器组，这是一种与向量长度无关（VLA）的 ABI。LLVM 在代码生成时根据目标硬件的 VLEN 决定实际向量长度。
+
+#### 4.2.2 编译时 pass 层（MathToVecLib.cpp）
 
 当 `isRvv == true` 时，`populateSleefRvvPatterns()` 注册了 26 个数学函数的 RVVM1 变体：
 
@@ -490,16 +587,25 @@ populatePatternsForOp<math::ExpOp>(patterns, gen("exp"), ...);
 // ... 共 26 个数学操作
 ```
 
-RVVM1 的名称生成规则：
-```
-Sleef_sinfx_u10rvvm1    → sin, f32, ulp<=10, rvvm1
-Sleef_cosdx_u10rvvm1    → cos, f64, ulp<=10, rvvm1
-Sleef_ceilfx_u00rvvm1   → ceil, f32, 忠实舍入, rvvm1
+`SleefNameGenerator` 的 RVVM1 模式：
+
+```cpp
+if (useRvvm1) {
+    return "Sleef_" + baseName + (bitwidth == 32 ? "f" : "d") +
+           "x" + ulpSuffix + "rvvm1";
+}
 ```
 
-与固定宽度向量的 SLEEF 不同（如 `Sleef_sinf4` 表示 4 个 float），RVVM1 变体使用可缩放向量类型，LLVM 在代码生成时根据目标硬件的 VLEN 决定实际向量长度。
+RVVM1 模式通过 `update_vec_size()` 中的 RVV 特征检测激活：
 
-**编译时门控层（compiler.py）**：
+```cpp
+if (feature == "v") {
+    isRvv = true;
+    vec_size_in_bits = std::max<size_t>(vec_size_in_bits, 128);
+}
+```
+
+#### 4.2.3 编译时门控层（compiler.py）
 
 ```python
 def _riscv_sleef_available(options):
@@ -519,9 +625,21 @@ _REQUIRED_RVVM1_SYMBOLS = (
 )
 ```
 
-此外还检查 ELF 头的 Machine 字段必须为 RISC-V（e_machine = 243），防止误用 x86 编译的 libsleef.a。
+完整的 9 步验证流程：
 
-**链接时层（_cross_build）**：
+1. `target_arch == "riscv64"`
+2. 清理后的目标特征包含 `"v"`
+3. 设置了 `TRITON_CPU_RISCV64_SLEEF_DIR` 环境变量
+4. 该路径下存在 `libsleef.a`
+5. `riscv64-linux-gnu-nm` 可用
+6. `nm --defined-only libsleef.a` 成功执行
+7. 所有 4 个必需 RVVM1 符号以已定义（`T`/`t`）形式出现
+8. `readelf -h libsleef.a` 可用且成功
+9. 所有 `Machine:` 行均包含 `RISC-V`
+
+`make_llir()`（MathToVecLib 分派）和 `_cross_build()`（链接器 `-lsleef` 标志）均使用同一门控。任何检查失败则数学函数回退到 libm。
+
+#### 4.2.4 链接时层（_cross_build）
 
 ```python
 if _riscv_sleef_available(options):
@@ -568,38 +686,85 @@ cpu.passes.ttcpuir.add_decompose_fp_conversions(
 
 ### 4.4 特征到 `-march` 的映射
 
-`_riscv_features_to_march()` 将 Triton 的 `target_features` 字符串转换为 GCC 的 `-march` 标志：
+`_riscv_features_to_march()` 将 Triton 的 `target_features` 字符串转换为 GCC 的 `-march` 标志。基础始终是 `rv64gc`（= rv64imafdc），然后按规范顺序追加扩展。
 
-```python
-# 映射规则：
-# 1. 基础始终是 "rv64gc"（= rv64imafdc）
-# 2. 如果有 +v，追加 "v"
-# 3. 按 _RISCV_GCC_EXTENSION_ORDER 追加扩展（用 _ 分隔）
+详细的映射表、扩展依赖关系和支持的扩展列表见 [参考手册](reference.md)。
 
-_RISCV_GCC_EXTENSION_ORDER = ("zfh", "zfbfmin", "zvfh", "zvfhmin")
+未知特征的回退策略：
+1. `_validate_riscv_features()` 发出 Python 警告
+2. `_riscv_features_to_march()` 返回 `rv64gc`（基线）
+3. `_sanitized_riscv_features()` 剥离所有扩展特征，仅返回基线集合
+4. 下游门控（ConvertDotToRVV、BF16/FP16 策略）一致看到基线特征集
 
-# 示例：
-# "+m,+a,+f,+d,+c"           → "rv64gc"
-# "+m,+a,+f,+d,+c,+v"        → "rv64gcv"
-# "+m,+a,+f,+d,+c,+v,+zfh"   → "rv64gcv_zfh"
-# "+m,+a,+f,+d,+c,+zfbfmin"  → "rv64gc_zfbfmin"
-# "+m,+a,+f,+d,+c,+v,+zvfh,+zfh" → "rv64gcv_zfh_zvfh"
+### 4.5 交叉编译流程
+
+#### 4.5.1 目标解析流程
+
+```
+GPUTarget("cpu", arch, warp_size=0)
+        │
+        v
+CPUBackend.__init__(target)
+  ├─ arch == 宿主架构 → 原生路径（与上游一致）
+  └─ arch != 宿主架构 → 查找 _TARGET_DEFAULTS[arch]
+       ├─ 找到   → 从默认值设置 cpu_arch/cpu_name/cpu_features
+       └─ 未找到 → 抛出 ValueError
+        │
+        v
+parse_options(opts)
+  ├─ 从 _TARGET_DEFAULTS 填充 target_{arch,triple,cpu,features,abi}
+  ├─ 校验：如果设置了任一 target 字段，则所有字段必须齐全
+  └─ 校验：target_arch 必须出现在 target_triple 中
+        │
+        v
+CPUOptions(target_arch="riscv64", target_triple="riscv64-unknown-linux-gnu",
+           target_cpu="generic-rv64", target_features="+m,+a,+f,+d,+c",
+           target_abi="lp64d")
 ```
 
-扩展依赖检查：
+#### 4.5.2 编译阶段分支逻辑
+
+每个阶段通过检查 `options.target_triple` 判断走原生路径还是交叉路径。
+
+**make_tttcir**：使用 `_effective_arch(opt)` 和 `_effective_features(opt)` 获取有效目标信息。riscv64 分支不启用 AMX、不启用 FMA dot，走通用路径或 RVV 路径。
+
+**make_llir**：
 
 ```python
-_RISCV_EXTENSION_DEPS = {
-    "zvfh": {"v", "zfh"},     # zvfh 需要 v 和 zfh
-    "zvfhmin": {"v"},          # zvfhmin 需要 v
-}
+if options.target_triple:
+    llvm.set_target(mod, triple, cpu, features)       # 显式设置目标
+    llvm.optimize_module(mod, O3, cpu, features, [],   # 目标感知优化
+                         enable_fp_fusion)
+else:
+    llvm.set_host_target(mod)                          # 宿主目标
+    llvm.optimize_module(mod, O3)                      # 宿主优化
 ```
 
-### 4.5 交叉编译流程（`_cross_build`）
+向量降级通过 `_effective_arch()` 传递给 `add_vector_to_llvmir`：
+- x86\_64: 设置 `opts.x86 = true`
+- aarch64: 设置 `opts.armNeon = true`
+- riscv64: 不设置架构特定标志，使用 OuterProduct 降级
 
-当 `target_triple` 指示非宿主架构时，`make_so()` 调用 `_cross_build()` 而非本地的 `_build()`。
+**make_asm**：
 
-完整流程：
+```python
+if options.target_triple:
+    llvm.translate_to_asm(src, triple, cpu, features,
+                          [], fp_fusion, False, fast_math)
+else:
+    llvm.translate_to_host_asm(src, fp_fusion, fast_math)
+```
+
+**make_so**：
+
+```python
+if options.target_triple:
+    _cross_build("kernel", asm_path, tmpdir, options)
+else:
+    _build(...)  # 原生宿主构建
+```
+
+#### 4.5.3 `_cross_build` 完整流程
 
 ```
 1. 查找交叉编译器
@@ -627,16 +792,61 @@ _RISCV_EXTENSION_DEPS = {
    - 用 readelf -h 确认 "RISC-V" 字样
 ```
 
-环境变量清单：
+#### 4.5.4 C++ 绑定修改
 
-| 变量 | 用途 |
-|------|------|
-| `TRITON_CPU_RISCV64_CC` | 交叉编译器路径 |
-| `TRITON_CPU_RISCV64_SYSROOT` | sysroot 路径 |
-| `TRITON_CPU_RISCV64_RUNTIME_DIR` | libTritonCPURuntime.so 所在目录 |
-| `TRITON_CPU_RISCV64_SLEEF_DIR` | libsleef.a 所在目录 |
-| `TRITON_CPU_RISCV64_QEMU` | qemu-riscv64 可执行文件路径 |
-| `TRITON_DISABLE_OPENMP` | 设置后禁用 OpenMP |
+**triton_cpu.cc: add_vector_to_llvmir**
+
+```cpp
+m.def("add_vector_to_llvmir",
+      [](mlir::PassManager &pm, bool reassoc_fp_reduction,
+         const std::string &target_arch) {
+        mlir::ConvertVectorToLLVMPassOptions opts;
+        opts.reassociateFPReductions = reassoc_fp_reduction;
+        if (target_arch == "x86_64" || ...) {
+          opts.x86 = true;
+        } else if (target_arch == "aarch64" || ...) {
+          opts.armNeon = true;
+        }
+        // riscv64 及未知架构：不设置架构特定标志
+        opts.vectorContractLowering = OuterProduct;
+        pm.addPass(createConvertVectorToLLVMPass(opts));
+      });
+```
+
+**llvm.cc: set_target**
+
+```cpp
+m.def("set_target",
+      [](llvm::Module *mod, const std::string &triple,
+         const std::string &cpu, const std::string &features) {
+        mod->setTargetTriple(Triple(triple));
+        auto target = TargetRegistry::lookupTarget(...);
+        auto machine = target->createTargetMachine(
+            triple, cpu, features, {}, Reloc::PIC_);
+        mod->setDataLayout(machine->createDataLayout());
+      });
+```
+
+#### 4.5.5 外来 ELF 检测
+
+`driver.py` 在调用 `ctypes.LoadLibrary` 之前读取 ELF 头部的 `e_machine` 字段（偏移 18 字节）：
+
+| 架构 | e_machine 值 |
+|------|-------------|
+| x86\_64 | 62 |
+| aarch64 | 183 |
+| riscv64 | 243 |
+
+若二进制的机器码与宿主不匹配，抛出 `RuntimeError` 并提示使用 qemu 执行。
+
+#### 4.5.6 添加新目标架构
+
+1. 在 `compiler.py` 的 `_TARGET_DEFAULTS` 中添加条目
+2. 在 `_find_cross_compiler()` 中添加该架构的交叉编译器候选名称
+3. 更新 `_cross_build()` 以从新目标的 features 和 ABI 推导 `-march`/`-mabi` 标志
+4. 更新 `_validate_elf_machine()` 添加新的 ELF machine 常量
+5. 更新 `driver.py` 中的 `_ELF_MACHINES` 常量
+6. 确保 LLVM 构建时在 `LLVM_TARGETS_TO_BUILD` 中包含新目标
 
 ---
 
@@ -646,7 +856,7 @@ _RISCV_EXTENSION_DEPS = {
 
 Triton kernel 的并行模型是：**每个 program 实例独立处理一个 tile，所有实例构成一个 3D grid**。在 CPU 后端，这个 grid 通过 OpenMP `parallel for` 映射到线程。
 
-核心调度代码在 `driver.py` 的 `run_omp_kernels` 模板中：
+核心调度代码在 `third_party/cpu/backend/driver.py` 的 `run_omp_kernels` 模板中：
 
 ```cpp
 // 1. 展平 3D grid 为 1D
@@ -678,6 +888,26 @@ for (size_t i = 0; i < N; ++i) {
 
 Grid 展开顺序是 `(z, y, x)`（z 最外层），这与 CUDA 的 grid 遍历顺序一致。每个 OpenMP 线程调用 kernel 函数时传入不同的 `(x, y, z)` 值，这就是 `tl.program_id()` 的来源。
 
+```
+  16 核示例：
+  vector_add(n=16384, BLOCK_SIZE=1024)
+  grid = (16,)  →  16 grid points
+
+  OMP_NUM_THREADS=16:
+    core  0: kernel(pid=0)  → arr[0:1024]       每核处理 1 个 block
+    core  1: kernel(pid=1)  → arr[1024:2048]
+    ...
+    core 15: kernel(pid=15) → arr[15360:16384]
+
+  OMP_NUM_THREADS=4:
+    core 0: pid=0,1,2,3     (schedule=static)    每核处理 4 个 block
+    core 1: pid=4,5,6,7
+    core 2: pid=8,9,10,11
+    core 3: pid=12,13,14,15
+```
+
+交叉编译时默认加 `-fopenmp`（`compiler.py:_cross_build()`），生成的 `.so` 已包含 OpenMP 并行代码。可通过 `TRITON_DISABLE_OPENMP=1` 禁用。
+
 ### 5.2 Kernel 函数 ABI
 
 编译后的 kernel 函数签名遵循以下 ABI 约定：
@@ -700,12 +930,7 @@ typedef void (*kernel_ptr_t)(
 );
 ```
 
-注意 `pid0/pid1/pid2` 使用 `int32_t`（有符号），而 `gridX/gridY/gridZ` 使用 `uint32_t`（无符号），这与 `FuncOpToLLVM.cpp` 中的类型定义一致：
-
-```cpp
-amendedInputTy.push_back(i32_ty);     // pid: signed
-amendedInputTy.push_back(ui32_ty);    // grid: unsigned
-```
+注意 `pid0/pid1/pid2` 使用 `int32_t`（有符号），而 `gridX/gridY/gridZ` 使用 `uint32_t`（无符号），这与 `FuncOpToLLVM.cpp` 中的类型定义一致。
 
 ### 5.3 constexpr 参数在编译时消除
 
@@ -762,6 +987,8 @@ Triton CPU 使用的是 **qemu-user（用户态仿真）**而非 qemu-system（�
 | 性能 | 快（适合测试） | 慢（需启动整个 OS） |
 | 需要 | 目标架构的 sysroot | 完整的根文件系统镜像 |
 | 共享库 | 通过 `-L sysroot` 查找 | 虚拟磁盘中的库 |
+| OpenMP | 完整支持（pthread 映射为宿主机线程） | 完整支持（vCPU 调度线程） |
+| 启动时间 | <1s | ~10s+ |
 
 `qemu-riscv64` 命令行参数示例：
 
@@ -773,13 +1000,14 @@ qemu-riscv64 \
     ./driver kernel.so kernel_name ...   # 执行驱动程序
 ```
 
-`-cpu max` 在需要 RVV 扩展时自动启用，由 `_needs_cpu_max()` 检查 `+v` 特征：
+`-cpu max` 在需要 RVV 扩展时自动启用，由 `_needs_cpu_max()` 检查 `+v` 特征。
 
-```python
-def _needs_cpu_max(self):
-    feature_set = _target_feature_set(self.target_features)
-    return "v" in feature_set
-```
+qemu-user 下可以验证的与不可验证的：
+
+- **多线程功能正确性**：OpenMP 多线程计算结果正确 ✓
+- **线程调度与同步**：pthread mutex / barrier 语义正确 ✓
+- **RVWMO 内存序**：qemu-user 继承宿主机内存模型（x86 TSO 比 RVWMO 更强），relaxed ordering 的 bug 可能被掩盖 ⚠
+- **真实多核性能**：翻译开销 + 宿主机调度，不代表真实 RISC-V 性能 ✗
 
 ### 6.2 QemuRunner 的 C 驱动模板架构
 
@@ -790,21 +1018,6 @@ def _needs_cpu_max(self):
 3. 准备输入数据（从文件读取）
 4. 按 grid 遍历方式调用 kernel
 5. 输出结果（写入文件）
-
-`qemu_runner.py` 中定义的驱动模板：
-
-| 模板 | 用途 | kernel 签名 |
-|------|------|-------------|
-| `_VECTOR_ADD_DRIVER` | 单线程向量加法 | `(float*, float*, float*, int, pid, ...)` |
-| `_VECTOR_ADD_OMP_DRIVER` | 多线程向量加法 | 同上，+ OpenMP |
-| `_BF16_DRIVER` | BF16 向量加法 | `(uint16_t*, uint16_t*, uint16_t*, ...)` |
-| `_FP16_DRIVER` | FP16 向量加法 | `(_Float16*, _Float16*, _Float16*, ...)` |
-| `_SOFTMAX_DRIVER` | Softmax | `(float* out, float* in, int n_cols, ...)` |
-| `_SOFTMAX_OMP_DRIVER` | 多线程 Softmax | 同上，+ OpenMP |
-| `_LAYERNORM_DRIVER` | LayerNorm 前向 | `(X, Y, W, B, Mean, Rstd, ...)` |
-| `_LAYERNORM_OMP_DRIVER` | 多线程 LayerNorm | 同上，+ OpenMP |
-| `_MATMUL_DRIVER` | 矩阵乘法 | `(float* a, float* b, float* c, M, N, K, strides..., pid, ...)` |
-| `_MLP_DRIVER` | MLP 三阶段流水线 | matmul1 → GeLU → matmul2 |
 
 驱动程序的编译和执行流程：
 
@@ -832,32 +1045,49 @@ def _run_qemu(self, binary, args, tmpdir):
     ret = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=60)
 ```
 
+QemuRunner 提供的驱动模板和对应的 API 方法见 [参考手册](reference.md)。
+
 ### 6.3 模型片段测试的分层设计
 
-测试文件 `python/test/unit/cpu/riscv64/test_triton_pipeline.py` 采用分层验证策略：
+测试按 Triton 特性复杂度递增排列，每个阶段引入恰好一个新计算范式：
 
 **第一层：单算子正确性**
-- `test_triton_vector_add_runs_under_qemu` — 基本向量加法
-- `test_rvv_vector_add_runs_under_qemu` — RVV 向量加法
-- `test_bf16_vector_add_qemu_correctness` — BF16 类型
-- `test_fp16_vector_add_qemu_correctness` — FP16 类型
+- 基本向量加法（vector_add）、RVV 向量加法
+- BF16/FP16 类型验证
 
-**第二层：归约操作正确性**
-- `test_softmax_baseline_qemu_correctness` — Softmax（含 exp, max, sum 归约）
-- `test_softmax_rvv_qemu_correctness` — RVV 版本 Softmax
-- `test_layernorm_baseline_qemu_correctness` — LayerNorm（含 mean, variance）
+**第二层：单遍归约 — Softmax**
 
-**第三层：组合 kernel 正确性**
-- `test_mlp_baseline_qemu_correctness` — MLP = matmul + GeLU + matmul
-- `test_mlp_rvv_qemu_correctness` — RVV 版本 MLP
+```
+Triton ops: tl.max + tl.exp + tl.sum
+Grid: 1D (one program per row)
+测试覆盖: baseline/RVV/OMP/all-inf/non-pow2 cols
+精度: atol=1e-4, rtol=1e-4
+```
+
+**第三层：多遍归约 — LayerNorm**
+
+```
+Triton ops: loop + tl.sum (mean) + tl.sum (var) + tl.sqrt + weight/bias
+Grid: 1D (one program per row)
+测试覆盖: baseline/multipass/RVV/OMP + baseline-vs-RVV 三输出对比
+精度: atol=1e-3, rtol=1e-3
+```
+
+**第四层：多 kernel 组合 — MLP**
+
+```
+Kernels: matmul1.so + gelu.so + matmul2.so (3 独立 .so)
+Flow: X[M,K] @ W1[K,H] → GELU → @W2[H,N]
+测试覆盖: baseline/RVV + invalid .so + wrong symbol + dimension mismatch
+精度: atol=0.1, rtol=1e-2
+```
 
 **横切验证维度**：
-- **基线 vs RVV 对比**：`test_softmax_baseline_vs_rvv_match` — 确保两种代码路径产生相同结果
-- **OMP 线程安全**：`test_softmax_omp_exact_cross_thread_equality` — threads=1 vs threads=4 位精确一致
-- **SLEEF 派发验证**：`test_softmax_rvv_sleef_dispatch` — 确认汇编中出现 SLEEF 符号
-- **指令集验证**：`test_rvv_vector_add_produces_rvv_instructions` — 确认汇编中有 vsetvli
-- **负向测试**：`test_baseline_vector_add_has_no_rvv` — 确认基线不包含 RVV 指令
-- **错误路径测试**：`test_mlp_invalid_so_raises`, `test_missing_cross_compiler_raises` 等
+- **RVV 双路径对比**：baseline rv64gc vs +v，确保两种代码路径产生相同结果
+- **OMP 线程安全**：threads=1 vs threads=4 位精确一致
+- **SLEEF 派发验证**：确认汇编中出现 SLEEF 符号
+- **指令集验证**：确认汇编中有 vsetvli（正向）和无 RVV（反向）
+- **负向测试**：missing compiler/qemu/symbol/timeout/dimensions
 
 ---
 
@@ -895,9 +1125,23 @@ third_party/cpu/include/TritonCPUTransforms/
 
 python/test/unit/cpu/riscv64/
     test_triton_pipeline.py    # 完整的 RISC-V 交叉编译 + QEMU 验证测试
+    test_backend.py            # 后端单元测试（选项解析、策略、ELF 验证）
+    test_parametric.py         # 参数化算子测试（1170+ 测试 + 30 RVV）
+    test_qemu_extensions.py    # QEMU 扩展验证（CPU 模型矩阵、GCC march）
+    test_ops.py                # LLVM IR 算子冒烟测试
 ```
 
-### 7.2 如果要添加一个新的 RISC-V 扩展支持
+### 7.2 相对上游 triton-cpu 的关键修改
+
+| 文件 | 修改内容 |
+|------|----------|
+| `triton_cpu.cc` | `add_vector_to_llvmir` 接受 `target_arch` 参数，按架构条件设置 `opts.x86`/`opts.armNeon` |
+| `compiler.py` | 新增 `_TARGET_DEFAULTS`、`CPUOptions` 目标字段、`_effective_arch`/`_effective_features`、交叉编译管线 |
+| `llvm.cc` | 新增 `set_target()` 绑定，扩展 `translate_to_asm()` 支持 `enable_fast_math` 参数 |
+| `driver.py` | `load_binary()` 中新增外来 ELF 架构检测 |
+| `qemu_runner.py` | 独立的 qemu-riscv64 执行工具 |
+
+### 7.3 如果要添加一个新的 RISC-V 扩展支持
 
 假设你要支持 RISC-V 的一个新扩展（例如 `zvbb` — 位操纵向量扩展）：
 
@@ -925,37 +1169,24 @@ _RISCV_GCC_EXTENSION_ORDER = ("zfh", "zfbfmin", "zvfh", "zvfhmin", "zvbb")
 
 **步骤 2：（可选）添加架构特化 pass**
 
-如果新扩展需要特殊的 IR 转换（例如将某些操作映射到新指令）：
+如果新扩展需要特殊的 IR 转换：
 
 1. 在 `third_party/cpu/lib/TritonCPUTransforms/` 下创建新的 pass 文件
 2. 在 `Passes.td` 中声明 pass
-3. 在 `compiler.py` 的 `make_tttcir()` 中，依据特征集条件注册 pass：
-
-```python
-if arch == "riscv64" and "zvbb" in features:
-    cpu.passes.ttcpuir.add_convert_xxx_to_zvbb(pm)
-```
+3. 在 `compiler.py` 的 `make_tttcir()` 中条件注册 pass
 
 **步骤 3：更新交叉编译链路**
 
-`_riscv_features_to_march()` 已经能自动处理新扩展（如果加入了 `_RISCV_GCC_EXTENSION_ORDER`），因此 `-march=rv64gcv_zvbb` 会自动正确生成。
+`_riscv_features_to_march()` 已经能自动处理新扩展（如果加入了 `_RISCV_GCC_EXTENSION_ORDER`），`-march` 会自动正确生成。
 
 **步骤 4：添加测试**
 
-在 `python/test/unit/cpu/riscv64/test_triton_pipeline.py` 中：
+在 `python/test/unit/cpu/riscv64/` 下添加：
+- 汇编级验证：确认包含新扩展特定指令
+- QEMU 端到端：通过 `qemu-riscv64 -cpu max` 验证正确性
+- 负向测试：确认基线不包含新扩展指令
 
-```python
-def test_zvbb_feature_produces_expected_instructions(monkeypatch, tmp_path):
-    compiled = _compile_add_with_features(
-        monkeypatch, tmp_path, "fp32",
-        "+m,+a,+f,+d,+c,+v,+zvbb")
-    asm = compiled.asm.get("asm", "")
-    # 验证汇编中包含 zvbb 特定指令
-    assert "vandn" in asm or "vbrev" in asm, \
-        "Kernel with +zvbb must produce zvbb instructions"
-```
-
-### 7.3 如果要添加一个新的测试
+### 7.4 如果要添加一个新的测试
 
 遵循以下模式：
 
@@ -998,18 +1229,7 @@ def _compile_my_kernel(monkeypatch, tmp_path, features=None, block_size=32):
 - 按 grid 维度遍历调用 kernel，传入正确的 6 个 pid/grid 参数
 - 从文件读取输入，将输出写入文件
 
-**4. 编写 QemuRunner 方法**（可选，如果驱动程序足够通用）
-
-```python
-def run_my_test(self, kernel_so_bytes, kernel_name, ...):
-    with tempfile.TemporaryDirectory() as tmpdir:
-        so_path = os.path.join(tmpdir, "kernel.so")
-        Path(so_path).write_bytes(kernel_so_bytes)
-        driver_bin = self._compile_driver(MY_DRIVER, tmpdir)
-        # ... 准备输入、调用 _run_qemu、验证输出
-```
-
-**5. 编写 pytest 测试函数**
+**4. 编写 pytest 测试函数**
 
 ```python
 # 汇编级验证（不需要 QEMU）
@@ -1025,14 +1245,6 @@ def test_my_kernel_qemu_correctness(monkeypatch, tmp_path):
         target_features="+m,+a,+f,+d,+c,+v"
     ).run_my_test(compiled.asm["so"], compiled.metadata.name, ...)
     np.testing.assert_allclose(out, expected, atol=1e-4, rtol=1e-4)
-
-# 基线 vs RVV 对比
-def test_my_kernel_baseline_vs_rvv_match(monkeypatch, tmp_path):
-    baseline = _compile_my_kernel(monkeypatch, tmp_path, None)
-    rvv = _compile_my_kernel(monkeypatch, tmp_path, "+m,+a,+f,+d,+c,+v")
-    out_base = ...
-    out_rvv = ...
-    np.testing.assert_allclose(out_base, out_rvv, atol=1e-4)
 ```
 
 **测试命名约定**：
@@ -1041,36 +1253,3 @@ def test_my_kernel_baseline_vs_rvv_match(monkeypatch, tmp_path):
 - `test_{kernel}_baseline_has_no_{feature}` — 负向验证
 - `test_{kernel}_baseline_vs_{variant}_match` — 一致性对比
 - `test_{kernel}_omp_exact_cross_thread_equality` — OMP 位精确
-
----
-
-## 附录 A：编译产物层级
-
-一次完整编译会产生以下中间产物，可通过 `compiled.asm` 字典访问：
-
-| 键 | 内容 | 用途 |
-|-----|------|------|
-| `"ttir"` | Triton IR 文本 | 调试前端转换 |
-| `"ttcir"` | Triton CPU IR 文本 | 调试 CPU 降级 |
-| `"tttcir"` | Target Triton CPU IR 文本 | 调试架构特化 |
-| `"llir"` | LLVM IR 文本 | 检查向量化、类型转换 |
-| `"asm"` | 汇编文本 | 验证指令选择（vsetvli, vfmacc 等） |
-| `"so"` | ELF 共享库二进制 | 实际执行的 kernel |
-
-## 附录 B：缓存键与重编译
-
-`CPUOptions.hash()` 计算缓存键时，除了所有编译选项外，还包括以下环境变量的值：
-
-```python
-for env_name in (
-    f"TRITON_CPU_{arch_upper}_CC",
-    f"TRITON_CPU_{arch_upper}_SYSROOT",
-    f"TRITON_CPU_{arch_upper}_RUNTIME_DIR",
-    f"TRITON_CPU_{arch_upper}_SLEEF_DIR",
-    f"TRITON_CPU_{arch_upper}_QEMU",
-    "TRITON_DISABLE_OPENMP",
-):
-    hash_dict[f"_env_{env_name}"] = os.environ.get(env_name, "")
-```
-
-这意味着更改 SLEEF 目录、sysroot 等环境变量会自动触发重编译，确保缓存的产物与当前环境一致。

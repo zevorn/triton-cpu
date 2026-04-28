@@ -69,6 +69,7 @@ riscv64-linux-gnu-nm --defined-only build/sleef-riscv64-install/lib/libsleef.a \
 ```
 
 Makefile 中的测试目标会自动设置 `TRITON_CPU_RISCV64_SLEEF_DIR`。
+SLEEF 集成的技术细节见 [架构文档](architecture.md)。
 
 ## 运行测试
 
@@ -94,14 +95,7 @@ make test-riscv64-parametric         # 完整矩阵
 make test-riscv64-all
 ```
 
-### 测试分层
-
-| 目标 | 测试数 | 覆盖内容 |
-|------|-------|---------|
-| `test-riscv64` | 3 | 冒烟：宿主机 CPU、交叉编译、qemu |
-| `test-riscv64-ops` | 26 | LLVM IR 算子 qemu 验证 |
-| `test-riscv64-backend` | 136 | 后端 + 管线 + 模型片段 |
-| `test-riscv64-parametric` | 1200 | 202 算子 x 5 形状 + 30 RVV |
+完整的测试覆盖矩阵见 [参考手册](reference.md)。
 
 ## 编写 Triton Kernel
 
@@ -180,68 +174,7 @@ output, expected = runner.run_vector_add(
 )
 ```
 
-### 模型片段测试
-
-除了基础算子，还支持更复杂的模型片段级 kernel：
-
-```python
-# Softmax（单遍行归约）
-output, expected = runner.run_softmax(
-    softmax_compiled.asm["so"], softmax_compiled.metadata.name,
-    n_rows=64, n_cols=256, block_size=256,
-)
-
-# LayerNorm（多遍归约）
-out_y, out_mean, out_rstd, exp_y, exp_mean, exp_rstd = \
-    runner.run_layernorm_fwd(
-        layernorm_compiled.asm["so"], layernorm_compiled.metadata.name,
-        M=32, N=128, block_size=128,
-    )
-
-# MLP（三 kernel 链式组合：matmul → GELU → matmul）
-output, expected = runner.run_mlp(
-    matmul1_so_bytes=mm1.asm["so"], matmul1_name=mm1.metadata.name,
-    gelu_so_bytes=gelu.asm["so"], gelu_name=gelu.metadata.name,
-    matmul2_so_bytes=mm2.asm["so"], matmul2_name=mm2.metadata.name,
-    M=16, K=64, H=128, N=64,
-)
-```
-
-## 环境变量参考
-
-| 变量 | 用途 | 默认值 |
-|------|------|--------|
-| `TRITON_CPU_BACKEND` | 启用 CPU 后端 | 未设置 |
-| `TRITON_CPU_RISCV64_CC` | 交叉编译器路径 | 自动检测 |
-| `TRITON_CPU_RISCV64_SYSROOT` | 交叉链接 sysroot | `/usr/riscv64-linux-gnu` |
-| `TRITON_CPU_RISCV64_RUNTIME_DIR` | libTritonCPURuntime.so 路径 | 未设置 |
-| `TRITON_CPU_RISCV64_SLEEF_DIR` | 交叉编译 SLEEF 库路径 | 未设置（回退 libm） |
-| `TRITON_CPU_RISCV64_QEMU` | qemu-riscv64 路径 | 自动检测 |
-| `TRITON_DISABLE_OPENMP` | 禁用 OpenMP 并行 | 未设置（启用） |
-| `OMP_NUM_THREADS` | OpenMP 线程数 | 系统核心数 |
-
-## 支持的 RISC-V 扩展
-
-| 特征标志 | GCC -march | 效果 |
-|---------|------------|------|
-| `+m,+a,+f,+d,+c` | `rv64gc` | 基线（必需） |
-| `+v` | `rv64gcv` | RVV 向量指令 + SLEEF RVVM1 数学库 |
-| `+zfbfmin` | `rv64gc_zfbfmin` | BF16 硬件转换（fcvt.bf16.s） |
-| `+zfh` | `rv64gc_zfh` | FP16 硬件运算（fadd.h） |
-| 未知特征 | `rv64gc`（警告） | 安全回退并打印警告 |
-
-## 多核并行
-
-Triton CPU 通过 OpenMP 将 grid point 映射到多个线程。每个
-`tl.program_id(axis)` 返回当前线程的网格坐标。
-
-```python
-# 16 个 grid point，4 个线程
-kernel[(16,)](x, y, out, n, BLOCK_SIZE=1024)
-# OMP_NUM_THREADS=4 时：每个线程处理 4 个 block
-```
-
-qemu-riscv64 用户态模式完整支持 OpenMP 多线程（pthread 映射为宿主机线程）。
+更多 QemuRunner 方法和支持的模型片段（Softmax、LayerNorm、MLP）见 [参考手册](reference.md)。
 
 ## 常见问题
 
@@ -285,3 +218,5 @@ make build-sleef-riscv64
 # 运行 x86 向量库测试
 TRITON_CPU_BACKEND=1 python -m pytest python/test/unit/cpu/test_math.py --device=cpu -q
 ```
+
+完整的环境变量列表和支持的 RISC-V 扩展见 [参考手册](reference.md)。

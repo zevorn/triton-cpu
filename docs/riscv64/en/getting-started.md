@@ -35,7 +35,7 @@ qemu-riscv64 --version            # QEMU 7.0+ recommended
 The cross-linker needs access to RISC-V system libraries:
 
 ```bash
-# Ubuntu automatically provides a sysroot at /usr/riscv64-linux-gnu
+# Ubuntu automatically provides sysroot at /usr/riscv64-linux-gnu
 ls /usr/riscv64-linux-gnu/lib/libc.so.6
 
 # If using a custom sysroot:
@@ -51,25 +51,26 @@ cd triton-cpu
 # Install Python dependencies and build
 pip install -e . --no-build-isolation -v
 
-# Verify the build succeeded
+# Verify build success
 TRITON_CPU_BACKEND=1 python -c "import triton; print('OK')"
 ```
 
-## Building the RISC-V SLEEF Math Library (Optional)
+## Building RISC-V SLEEF Math Library (Optional)
 
 SLEEF provides vectorized math functions (sin, cos, exp, log) for RVV.
 Without SLEEF, math operations fall back to scalar libm.
 
 ```bash
-# Two-stage build: first compile native tools, then cross-compile the library
+# Two-stage build: compile native tools first, then cross-compile library
 make build-sleef-riscv64
 
-# Verify that RVVM1 symbols exist
+# Verify RVVM1 symbols exist
 riscv64-linux-gnu-nm --defined-only build/sleef-riscv64-install/lib/libsleef.a \
     | grep Sleef_sinfx_u10rvvm1
 ```
 
-The test targets in the Makefile automatically set `TRITON_CPU_RISCV64_SLEEF_DIR`.
+Makefile test targets automatically set `TRITON_CPU_RISCV64_SLEEF_DIR`.
+For SLEEF integration technical details, see the [Architecture Document](architecture.md).
 
 ## Running Tests
 
@@ -79,7 +80,7 @@ The test targets in the Makefile automatically set `TRITON_CPU_RISCV64_SLEEF_DIR
 make test-riscv64
 ```
 
-This runs three tests: host CPU vector_add, riscv64 cross-compilation, and qemu execution verification.
+Runs three tests: host CPU vector_add, riscv64 cross-compilation, qemu execution verification.
 
 ### Full Test Suite
 
@@ -87,27 +88,19 @@ This runs three tests: host CPU vector_add, riscv64 cross-compilation, and qemu 
 # Backend + pipeline tests (including model fragments)
 make test-riscv64-backend
 
-# Parameterized operator tests (1170+ tests)
-make test-riscv64-parametric-smoke   # Excludes slow tests
+# Parametric operator tests (1170+ tests)
+make test-riscv64-parametric-smoke   # Exclude slow tests
 make test-riscv64-parametric         # Full matrix
 
 # All tests
 make test-riscv64-all
 ```
 
-### Test Tiers
-
-| Target | Test Count | Coverage |
-|--------|-----------|----------|
-| `test-riscv64` | 3 | Smoke: host CPU, cross-compilation, qemu |
-| `test-riscv64-ops` | 26 | LLVM IR operator qemu verification |
-| `test-riscv64-backend` | 136 | Backend + pipeline + model fragments |
-| `test-riscv64-parametric` | 1200 | 202 operators x 5 shapes + 30 RVV |
+For the full test coverage matrix, see the [Reference Guide](reference.md).
 
 ## Writing Triton Kernels
 
-Triton kernels for the CPU backend are written exactly the same way as for GPU;
-the only difference is the launch mechanism.
+Triton kernels for the CPU backend are written identically to GPU kernels; only the launch mechanism differs.
 
 ### Example: Vector Addition
 
@@ -125,8 +118,8 @@ def vector_add_kernel(x_ptr, y_ptr, out_ptr, n, BLOCK_SIZE: tl.constexpr):
     y = tl.load(y_ptr + offsets, mask=mask)
     tl.store(out_ptr + offsets, x + y, mask=mask)
 
-# Run on the host CPU
-# Requires setting the environment variable TRITON_CPU_BACKEND=1
+# Run on host CPU
+# Requires TRITON_CPU_BACKEND=1 environment variable
 n = 1024
 x = torch.randn(n)
 y = torch.randn(n)
@@ -167,7 +160,7 @@ asm = compiled.asm["asm"]       # RISC-V assembly
 so_bytes = compiled.asm["so"]   # Cross-linked shared library (ELF)
 ```
 
-### Executing Under QEMU
+### Running Under QEMU
 
 Use `QemuRunner` to execute cross-compiled kernels:
 
@@ -182,70 +175,7 @@ output, expected = runner.run_vector_add(
 )
 ```
 
-### Model Fragment Tests
-
-In addition to basic operators, more complex model-fragment-level kernels are
-also supported:
-
-```python
-# Softmax (single-pass row reduction)
-output, expected = runner.run_softmax(
-    softmax_compiled.asm["so"], softmax_compiled.metadata.name,
-    n_rows=64, n_cols=256, block_size=256,
-)
-
-# LayerNorm (multi-pass reduction)
-out_y, out_mean, out_rstd, exp_y, exp_mean, exp_rstd = \
-    runner.run_layernorm_fwd(
-        layernorm_compiled.asm["so"], layernorm_compiled.metadata.name,
-        M=32, N=128, block_size=128,
-    )
-
-# MLP (three-kernel chained composition: matmul -> GELU -> matmul)
-output, expected = runner.run_mlp(
-    matmul1_so_bytes=mm1.asm["so"], matmul1_name=mm1.metadata.name,
-    gelu_so_bytes=gelu.asm["so"], gelu_name=gelu.metadata.name,
-    matmul2_so_bytes=mm2.asm["so"], matmul2_name=mm2.metadata.name,
-    M=16, K=64, H=128, N=64,
-)
-```
-
-## Environment Variable Reference
-
-| Variable | Purpose | Default |
-|----------|---------|---------|
-| `TRITON_CPU_BACKEND` | Enable the CPU backend | Not set |
-| `TRITON_CPU_RISCV64_CC` | Cross-compiler path | Auto-detected |
-| `TRITON_CPU_RISCV64_SYSROOT` | Cross-linking sysroot | `/usr/riscv64-linux-gnu` |
-| `TRITON_CPU_RISCV64_RUNTIME_DIR` | libTritonCPURuntime.so path | Not set |
-| `TRITON_CPU_RISCV64_SLEEF_DIR` | Cross-compiled SLEEF library path | Not set (falls back to libm) |
-| `TRITON_CPU_RISCV64_QEMU` | qemu-riscv64 path | Auto-detected |
-| `TRITON_DISABLE_OPENMP` | Disable OpenMP parallelism | Not set (enabled) |
-| `OMP_NUM_THREADS` | OpenMP thread count | System core count |
-
-## Supported RISC-V Extensions
-
-| Feature Flag | GCC -march | Effect |
-|-------------|------------|--------|
-| `+m,+a,+f,+d,+c` | `rv64gc` | Baseline (required) |
-| `+v` | `rv64gcv` | RVV vector instructions + SLEEF RVVM1 math library |
-| `+zfbfmin` | `rv64gc_zfbfmin` | BF16 hardware conversion (fcvt.bf16.s) |
-| `+zfh` | `rv64gc_zfh` | FP16 hardware arithmetic (fadd.h) |
-| Unknown feature | `rv64gc` (warning) | Safe fallback with a printed warning |
-
-## Multi-Core Parallelism
-
-Triton CPU maps grid points to multiple threads via OpenMP. Each
-`tl.program_id(axis)` returns the grid coordinate of the current thread.
-
-```python
-# 16 grid points, 4 threads
-kernel[(16,)](x, y, out, n, BLOCK_SIZE=1024)
-# With OMP_NUM_THREADS=4: each thread processes 4 blocks
-```
-
-qemu-riscv64 user mode fully supports OpenMP multi-threading (pthreads are
-mapped to host threads).
+For more QemuRunner methods and supported model fragments (Softmax, LayerNorm, MLP), see the [Reference Guide](reference.md).
 
 ## FAQ
 
@@ -257,36 +187,37 @@ Set `TRITON_CPU_BACKEND=1` at runtime:
 TRITON_CPU_BACKEND=1 python your_script.py
 ```
 
-### Cross-compiler not found
+### Cross-Compiler Not Found
 
-Install `riscv64-linux-gnu-gcc` or manually specify the path:
+Install `riscv64-linux-gnu-gcc` or specify the path manually:
 
 ```bash
 export TRITON_CPU_RISCV64_CC=/opt/riscv/bin/riscv64-unknown-linux-gnu-gcc
 ```
 
-### QEMU execution fails
+### QEMU Execution Fails
 
-Verify that the sysroot contains the required libraries:
+Verify the sysroot contains required libraries:
 
 ```bash
 qemu-riscv64 -L /usr/riscv64-linux-gnu /usr/riscv64-linux-gnu/bin/ls
 ```
 
-### SLEEF tests are skipped
+### SLEEF Tests Skipped
 
-You need to build the RISC-V SLEEF library first:
+Build the RISC-V SLEEF library first:
 
 ```bash
 make build-sleef-riscv64
 ```
 
-### Vector library tests fail
+### Vector Library Tests Fail
 
-Make sure the vector size detection in `test_math.py` is consistent with the
-backend:
+Ensure `test_math.py` vector size detection matches the backend:
 
 ```bash
 # Run x86 vector library tests
 TRITON_CPU_BACKEND=1 python -m pytest python/test/unit/cpu/test_math.py --device=cpu -q
 ```
+
+For the full environment variable list and supported RISC-V extensions, see the [Reference Guide](reference.md).
