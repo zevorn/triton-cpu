@@ -78,6 +78,88 @@ test-proton: all
 	$(PYTEST) third_party/proton/test/test_override.py
 	$(PYTEST) third_party/proton/test/test_instrumentation.py::test_overhead
 
+# RISC-V 64-bit cross-compilation
+
+RISCV64_SLEEF_NATIVE_DIR := $(ROOT_DIR)/build/sleef-native
+RISCV64_SLEEF_BUILD_DIR := $(ROOT_DIR)/build/sleef-riscv64
+RISCV64_SLEEF_INSTALL_DIR := $(ROOT_DIR)/build/sleef-riscv64-install
+RISCV64_TOOLCHAIN := $(ROOT_DIR)/cmake/riscv64-linux-gnu.toolchain.cmake
+
+RISCV64_ENV := TRITON_CPU_BACKEND=1 \
+	TRITON_BACKENDS_IN_TREE=1 \
+	TRITON_CPU_RISCV64_SLEEF_DIR=$(RISCV64_SLEEF_INSTALL_DIR)/lib \
+	PYTHONPATH="$(ROOT_DIR)/python"
+
+SLEEF_COMMON_OPTS := \
+	-DSLEEF_BUILD_LIBM=ON \
+	-DSLEEF_BUILD_DFT=OFF \
+	-DSLEEF_BUILD_QUAD=OFF \
+	-DSLEEF_BUILD_GNUABI_LIBS=OFF \
+	-DSLEEF_BUILD_SCALAR_LIB=OFF \
+	-DSLEEF_BUILD_TESTS=OFF \
+	-DSLEEF_BUILD_INLINE_HEADERS=OFF \
+	-DBUILD_SHARED_LIBS=OFF
+
+.PHONY: build-sleef-native
+build-sleef-native:
+	cmake -S $(ROOT_DIR)/third_party/sleef -B $(RISCV64_SLEEF_NATIVE_DIR) \
+		$(SLEEF_COMMON_OPTS)
+	cmake --build $(RISCV64_SLEEF_NATIVE_DIR) -j$(NUM_PROCS) --target mkrename mkrename_gnuabi mkmasked_gnuabi mkdisp mkalias
+
+.PHONY: build-sleef-riscv64
+build-sleef-riscv64: build-sleef-native
+	cmake -S $(ROOT_DIR)/third_party/sleef -B $(RISCV64_SLEEF_BUILD_DIR) \
+		-DCMAKE_TOOLCHAIN_FILE=$(RISCV64_TOOLCHAIN) \
+		-DCMAKE_INSTALL_PREFIX=$(RISCV64_SLEEF_INSTALL_DIR) \
+		-DNATIVE_BUILD_DIR=$(RISCV64_SLEEF_NATIVE_DIR) \
+		$(SLEEF_COMMON_OPTS)
+	cmake --build $(RISCV64_SLEEF_BUILD_DIR) -j$(NUM_PROCS)
+	cmake --install $(RISCV64_SLEEF_BUILD_DIR)
+
+# RISC-V 64-bit tests
+
+.PHONY: test-riscv64
+test-riscv64:
+	$(RISCV64_ENV) $(PYTHON) $(ROOT_DIR)/python/test/unit/cpu/riscv64/test_smoke.py
+
+.PHONY: test-riscv64-ops
+test-riscv64-ops:
+	$(RISCV64_ENV) $(PYTEST) -q \
+		$(ROOT_DIR)/python/test/unit/cpu/riscv64/test_ops.py
+
+.PHONY: test-riscv64-backend
+test-riscv64-backend:
+	$(RISCV64_ENV) $(PYTEST) -v \
+		$(ROOT_DIR)/python/test/unit/cpu/riscv64/test_backend.py \
+		$(ROOT_DIR)/python/test/unit/cpu/riscv64/test_triton_pipeline.py
+
+.PHONY: test-riscv64-parametric-smoke
+test-riscv64-parametric-smoke:
+	$(RISCV64_ENV) $(PYTEST) -q -m "not slow" \
+		$(ROOT_DIR)/python/test/unit/cpu/riscv64/test_parametric.py
+
+.PHONY: test-riscv64-parametric
+test-riscv64-parametric:
+	$(RISCV64_ENV) $(PYTEST) -q \
+		$(ROOT_DIR)/python/test/unit/cpu/riscv64/test_parametric.py
+
+RISCV64_DEBUG_DIR := $(ROOT_DIR)/build/riscv64-debug
+
+.PHONY: debug-riscv64
+debug-riscv64:
+	@echo "=== RISC-V 64 Pipeline Debug: dumping all compilation stages ==="
+	$(RISCV64_ENV) $(PYTHON) \
+		$(ROOT_DIR)/python/test/unit/cpu/riscv64/debug_dump_pipeline.py \
+		$(RISCV64_DEBUG_DIR)
+	@echo ""
+	@echo "=== Stage artifacts ==="
+	@ls -lh $(RISCV64_DEBUG_DIR)/
+	@echo ""
+	@cat $(RISCV64_DEBUG_DIR)/README.txt
+
+.PHONY: test-riscv64-all
+test-riscv64-all: test-riscv64 test-riscv64-ops test-riscv64-backend test-riscv64-parametric
+
 .PHONY: test-python
 test-python: test-unit test-regression test-interpret test-proton
 
