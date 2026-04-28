@@ -346,10 +346,10 @@ x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
 1. **ConvertDotToAMX**（x86 AMX 扩展）
 2. **ConvertDotToFMA**（x86 AVX512）
-3. **ConvertDotToRVV**（RISC-V RVV，详见 [4.1 节](#41-convertdottorrvv-pass)）
+3. **ConvertDotToRVV**（RISC-V RVV，详见 [4.1 节](#41-convertdottorvv-pass)）
 4. **ConvertDotGeneric**（通用回退，展开为标量循环）
 
-ConvertDotToRVV 将一个 `cpu::DotOp`（形状 `[M, K] x [K, N] → [M, N]`）展开为行级向量 FMA 操作，LLVM 后端将其映射为 RVV 的 `vfmacc.vf` 指令。详细设计见 [4.1 节](#41-convertdottorrvv-pass)。
+ConvertDotToRVV 将一个 `cpu::DotOp`（形状 `[M, K] x [K, N] → [M, N]`）展开为行级向量 FMA 操作，LLVM 后端将其映射为 RVV 的 `vfmacc.vf` 指令。详细设计见 [4.1 节](#41-convertdottorvv-pass)。
 
 ### 3.3 `tl.program_id` → 函数参数
 

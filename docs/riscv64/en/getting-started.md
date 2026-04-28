@@ -79,16 +79,9 @@ git submodule update --init third_party/sleef
 # Method 1: pip install (simple)
 pip install -e . --no-build-isolation -v
 
-# Method 2: use custom LLVM build directory (point to the RISCV LLVM built above)
-LLVM_BUILD=/path/to/llvm-project/build
-cmake . -G Ninja -B build/riscv \
-  -DTRITON_CODEGEN_BACKENDS="nvidia;amd;cpu" \
-  -DLLVM_INCLUDE_DIRS=$LLVM_BUILD/include \
-  -DLLVM_LIBRARY_DIR=$LLVM_BUILD/lib \
-  -DMLIR_DIR=$LLVM_BUILD/lib/cmake/mlir \
-  -DLLD_DIR=$LLVM_BUILD/lib/cmake/lld \
-  -DCMAKE_CXX_FLAGS="-Wno-error=stringop-overflow"
-ninja -C build/riscv -j4
+# Method 2: pip install with custom LLVM (point to the RISCV LLVM built above)
+LLVM_SYSPATH=/path/to/llvm-project/build \
+  pip install -e . --no-build-isolation -v
 
 # Verify build success
 TRITON_CPU_BACKEND=1 python -c "import triton; print('OK')"

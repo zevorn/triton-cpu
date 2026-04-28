@@ -325,10 +325,10 @@ Without mask, it becomes a plain LLVM `load` instruction. In the RISC-V backend,
 
 1. **ConvertDotToAMX** (x86 AMX extension)
 2. **ConvertDotToFMA** (x86 AVX512)
-3. **ConvertDotToRVV** (RISC-V RVV, see [Section 4.1](#41-convertdottorrvv-pass))
+3. **ConvertDotToRVV** (RISC-V RVV, see [Section 4.1](#41-convertdottorvv-pass))
 4. **ConvertDotGeneric** (generic fallback, expands to scalar loops)
 
-ConvertDotToRVV expands a `cpu::DotOp` (shape `[M, K] x [K, N] → [M, N]`) into row-level vector FMA operations, which the LLVM backend maps to RVV `vfmacc.vf` instructions. Detailed design in [Section 4.1](#41-convertdottorrvv-pass).
+ConvertDotToRVV expands a `cpu::DotOp` (shape `[M, K] x [K, N] → [M, N]`) into row-level vector FMA operations, which the LLVM backend maps to RVV `vfmacc.vf` instructions. Detailed design in [Section 4.1](#41-convertdottorvv-pass).
 
 ### 3.3 `tl.program_id` → Function Arguments
 
